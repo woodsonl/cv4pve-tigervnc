@@ -13,7 +13,9 @@ not affiliated with Corsinvest or Proxmox.
 ## Requirements
 
 - [TigerVNC](https://www.tigervnc.org/) for macOS. Verified against 1.16.2.
-- cv4pve-vdi 1.8.0, the release whose `.vv` writer this matches.
+- cv4pve-vdi 1.8.0, the release whose `.vv` writer this matches. The `.vv`
+  fields are unchanged in `Corsinvest.ProxmoxVE.Api.Extension` 9.2.6, so the
+  wrapper works with a build that carries it too.
 - Python 3. Stdlib only, nothing to install. Verified on the macOS system
   Python 3.9.6.
 
@@ -31,13 +33,11 @@ without cv4pve-vdi at all:
 ```
 
 It mints the one-time ticket over SSH (root key access to the host), bridges
-the websocket itself, and runs the wrapper. It exists because cv4pve-vdi's
-bridge stops relaying viewer input while the screen keeps updating, so its
-consoles can render but accept no input; the standalone launcher relays both
-directions until the viewer exits, and closes the viewer's socket the moment
-the session ends so no window is left painting a dead console. TLS certificate
-validation is on by default; pass `--insecure` for a self-signed host (the
-root session cookie then rides an unvalidated connection).
+the websocket itself, and runs the wrapper. The bridge relays both directions
+until the viewer exits and closes the viewer's socket the moment the session
+ends, so no window is left painting a dead console. TLS certificate validation
+is on by default; pass `--insecure` for a self-signed host (the root session
+cookie then rides an unvalidated connection).
 
 
 Then in cv4pve-vdi, under Settings → Launchers:
@@ -128,10 +128,12 @@ Two host-side lifetimes are worth knowing. The console ticket's roughly
 40-second window constrains opening a connection, not a session already
 running. An open session ends when the proxy task hits its idle timeout,
 about 15 minutes with no traffic in either direction, or when an exclusive
-client connects. When that happens, cv4pve-vdi's bridge does not always tell
-the viewer — it can leave the local socket open, so TigerVNC keeps the last
-framebuffer and your input goes nowhere. Close the window and open the
-console again.
+client connects. cv4pve-vdi 1.8.0 ships `Corsinvest.ProxmoxVE.Api.Extension`
+9.2.4, whose bridge can leave the local socket open when the session ends, so
+TigerVNC keeps the last framebuffer and your input goes nowhere. That is fixed
+in the library's 9.2.6, which closes both sides together and logs which
+direction stopped. Until the app ships a release that carries it, close the
+window and open the console again.
 
 ## Errors
 
