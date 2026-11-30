@@ -5,6 +5,9 @@
     "cv4pve_tigervnc_wrapper.py": [
       "test_cv4pve_tigervnc_wrapper.py"
     ],
+    "make_vdi_app.py": [
+      "test_make_vdi_app.py"
+    ],
     "ruff.toml": [
       "test_cv4pve_tigervnc_wrapper.py"
     ],
@@ -19,6 +22,8 @@
     "allow": [
       "cv4pve_tigervnc_wrapper.py",
       "test_cv4pve_tigervnc_wrapper.py",
+      "make_vdi_app.py",
+      "test_make_vdi_app.py",
       "ruff.toml",
       ".github"
     ]
