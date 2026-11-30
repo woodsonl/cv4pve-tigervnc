@@ -39,6 +39,10 @@ ends, so no window is left painting a dead console. TLS certificate validation
 is on by default; pass `--insecure` for a self-signed host (the root session
 cookie then rides an unvalidated connection).
 
+When PVE drops the session, the launcher mints a fresh ticket and opens a new
+console rather than leaving a dead window on screen. Pass `--no-reconnect` for
+the previous single-session behavior. See [Reconnect](#reconnect).
+
 
 Then in cv4pve-vdi, under Settings → Launchers:
 
@@ -82,7 +86,8 @@ VncAuth secret, which is what TigerVNC needs. The steps:
 4. Launch the viewer:
 
    ```
-   vncviewer -passwd <password-file> -SecurityTypes VncAuth 127.0.0.1::49312
+   vncviewer -passwd <password-file> -SecurityTypes VncAuth -Shared \
+     -ReconnectOnError=0 127.0.0.1::49312
    ```
 
    The double colon matters. TigerVNC reads `host:N` as display `N` and adds
@@ -113,6 +118,14 @@ not point the script at a file you want to keep), and a viewer that dies of a
 signal exits the wrapper with 128+N rather than the viewer's raw negative
 status.
 
+The wrapper also passes `-ReconnectOnError=0`, so the viewer never offers a
+reconnect of its own. That applies to the cv4pve-vdi path as well as to
+`pve_console.py`: the viewer re-dials the address it was given, which is the
+local bridge, and by the time a prompt appears that bridge has been disposed.
+Under cv4pve-vdi the option costs nothing that worked reliably; under
+`pve_console.py` it would compete with the launcher's own reconnect (see
+[Reconnect](#reconnect)).
+
 ## If the picture freezes
 
 A frozen frame means the session is dead, not busy. TigerVNC connects with
@@ -133,7 +146,44 @@ client connects. cv4pve-vdi 1.8.0 ships `Corsinvest.ProxmoxVE.Api.Extension`
 TigerVNC keeps the last framebuffer and your input goes nowhere. That is fixed
 in the library's 9.2.6, which closes both sides together and logs which
 direction stopped. Until the app ships a release that carries it, close the
-window and open the console again.
+window and open the console again. `pve_console.py` is not affected: it bridges
+the websocket itself and closes both sides together, and it reconnects (see
+[Reconnect](#reconnect)).
+
+## Reconnect
+
+PVE ends a console session for reasons that have nothing to do with you: the
+proxy task's idle timeout (about 15 minutes with no traffic either way), a
+backup or snapshot pausing the guest agent, an exclusive client connecting from
+elsewhere, or the bridge being disposed when its websocket is torn down. When
+that happens, `pve_console.py` notices that the websocket closed while the
+viewer was still connected, and starts a fresh session: a new `pvesh vncproxy`
+mint, a new websocket, a new local listener, a new viewer window.
+
+It retries five times, two seconds apart, then gives up with status 1, since a
+run that exhausted its retries did not end because anyone closed the window.
+That budget counts consecutive failures, not lifetime ones: a session that ran
+for a minute or more resets it, because otherwise a console you left open would
+spend its whole allowance on PVE's routine idle timeouts and then refuse to
+reconnect the first time it genuinely needed to. A VM that is really gone fails
+at the mint in well under a second, so its attempts never reset and the loop
+still stops. A reconnect that fails outright (an ssh blip, a pveproxy that has
+not settled) costs an attempt and is retried; the very first attempt is never
+retried, so a switched-off VM or a mistyped `--vmid` answers the ordinary
+one-line `error:` path immediately. `--no-reconnect` keeps the older contract and
+reports the viewer's own status.
+
+The launcher owns retries rather than TigerVNC because the viewer's own
+reconnect re-dials the address it was given, which is the launcher's local
+listener, and that bridge is gone by the time the prompt appears. The wrapper
+therefore passes `-ReconnectOnError=0`, so the viewer exits when the session
+ends instead of offering a reconnect that cannot succeed.
+
+Closing the window yourself is not retried. The launcher tells the two apart by
+which side of the bridge stopped first: if the viewer's TCP connection ends
+before the websocket does, you dismissed the console and nothing is reopened.
+`SIGTERM`, `SIGINT`, and `SIGHUP` also stop the loop, so an interrupt is never
+answered with a new window.
 
 ## Errors
 

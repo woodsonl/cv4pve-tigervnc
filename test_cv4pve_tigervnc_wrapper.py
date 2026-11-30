@@ -439,6 +439,11 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("-SecurityTypes", argv)
         self.assertIn("-Shared", argv)
 
+    def test_viewer_reconnect_is_disabled(self):
+        # Value: protects=the launcher owning retries, by keeping the viewer from offering a reconnect that re-dials a bridge which is already torn down; fails_when=-ReconnectOnError=0 is dropped, so TigerVNC's default (on) prompts the user to reconnect against a dead local port; why_new=the launcher now re-mints a ticket and re-bridges, which the viewer cannot do itself; seam=none; no_claim=that TigerVNC honours the flag (verified against v1.16.2's own parameter list)
+        argv = w.build_viewer_argv("/vncviewer", "/tmp/pw.bin", 5900)
+        self.assertIn("-ReconnectOnError=0", argv)
+
     def test_env_stripped(self):
         with mock.patch.dict(os.environ, {"VNC_PASSWORD": "stale", "VNC_USERNAME": "bob"}):
             env = w.child_env()
@@ -598,7 +603,7 @@ class LaunchTests(unittest.TestCase):
             rc = w.main([vv_path])
         self.assertEqual(rc, 7)  # wrapper waited for the child and passed rc up
         with open(argv_log) as fh:
-            self.assertEqual(fh.read().split(), ["-SecurityTypes", "VncAuth", "-Shared", f"127.0.0.1::{PORT}"])
+            self.assertEqual(fh.read().split(), ["-SecurityTypes", "VncAuth", "-Shared", "-ReconnectOnError=0", f"127.0.0.1::{PORT}"])
         self.assertFalse(os.path.exists(vv_path))
         residue = [f for f in os.listdir(tempfile.gettempdir()) if f.startswith(".pve-vnc-passwd-")]
         self.assertEqual(residue, [])

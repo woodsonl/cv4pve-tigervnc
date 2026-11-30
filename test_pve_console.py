@@ -5,6 +5,7 @@ TLS wiring, the mint error contract, and argument handling. No network, no
 viewer, no PVE."""
 
 import base64
+import contextlib
 import errno
 import io
 import os
@@ -12,7 +13,10 @@ import signal
 import socket
 import ssl
 import struct
+import shutil
 import subprocess
+import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -206,6 +210,136 @@ class BridgeSetupTests(unittest.TestCase):
         # bridge_and_launch's finally arms the teardown flag; a leaked value
         # would make the signal-handler test order-dependent.
         pc._SHUTDOWN_STATE["tearing_down"] = False
+
+    def test_signal_during_setup_removes_the_ticket_file(self):
+        # Value: protects=the plaintext session ticket not outliving an
+        # interrupt that lands after the .vv is written but before the session
+        # reaches steady state, and the listener and websocket not being left
+        # open; fails_when=those handles are allocated outside the try/finally
+        # that releases them, so only the Popen-OSError branch cleans up and a
+        # SystemExit from the signal handler leaks all three; why_new=the
+        # reconnect loop walks this window once per attempt and is what makes a
+        # signal land in it; seam=real mkdtemp and real file write, sockets
+        # mocked, Popen raises SystemExit as the handler would; no_claim=that
+        # the leaked ticket is still usable (it is one-time and already spent)
+        scratch = tempfile.mkdtemp()
+        real_mkdtemp = tempfile.mkdtemp
+        made = []
+
+        def spy_mkdtemp(*a, **k):
+            path = real_mkdtemp(dir=scratch)
+            made.append(path)
+            return path
+
+        ws_sock = mock.Mock()
+        closes = []
+
+        class Listener:
+            def bind(self, a):
+                pass
+
+            def listen(self, n):
+                pass
+
+            def getsockname(self):
+                return ("127.0.0.1", 45678)
+
+            def settimeout(self, t):
+                pass
+
+            def accept(self):
+                raise AssertionError("not reached")
+
+            def close(self):
+                closes.append("listener")
+
+        pc._SHUTDOWN_STATE["tearing_down"] = False
+        try:
+            with mock.patch.object(pc.tempfile, "mkdtemp", spy_mkdtemp), \
+                    mock.patch.object(pc, "ws_connect",
+                                      return_value=(ws_sock, b"")), \
+                    mock.patch.object(pc.socket, "socket",
+                                      return_value=Listener()), \
+                    mock.patch.object(pc.subprocess, "Popen",
+                                      side_effect=SystemExit(143)):
+                args = mock.Mock(host="h", node="n", vmid=101, viewer=None,
+                                 validate_cert=True)
+                with self.assertRaises(SystemExit):
+                    pc.bridge_and_launch({"port": "5900", "ticket": "TICKET"},
+                                         "cookie", args)
+            self.assertEqual(len(made), 1, "expected one temp dir")
+            self.assertFalse(os.path.exists(made[0]),
+                             "the temp dir holding the plaintext ticket "
+                             "survived an interrupt during setup")
+            self.assertIn("listener", closes)
+            ws_sock.close.assert_called_once_with()
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def test_teardown_leaves_signals_catchable_again(self):
+        # Value: protects=the launcher being stoppable by Ctrl-C after its
+        # first session, which is the whole point of a reconnecting loop;
+        # fails_when=the teardown finally arms the ignore-signals flag and
+        # nothing clears it, so every session after the first ignores TERM,
+        # INT and HUP and only SIGKILL can stop the process; why_new=on main
+        # the process exited after one session, so a stuck flag was invisible;
+        # seam=bridge_and_launch with sockets, viewer and Popen mocked;
+        # no_claim=that a real signal is delivered during the tail (the
+        # handler tests cover what the handler does with the flag)
+        pc._SHUTDOWN_STATE["tearing_down"] = False
+        tcp = mock.Mock()
+        reader = mock.Mock()
+        reader.frame.side_effect = EOFError  # ws_to_tcp exits at once
+        armed_during_tail = []
+        real_unlink = os.unlink
+
+        def spy_unlink(path):
+            # Called from inside the cleanup tail, which is exactly where the
+            # guard has to be armed.
+            armed_during_tail.append(pc._SHUTDOWN_STATE["tearing_down"])
+            return real_unlink(path)
+
+        with mock.patch.object(pc.os, "unlink", spy_unlink):
+            self._run_bridge(tcp, lambda: (tcp, ("127.0.0.1", 1)), reader)
+        self.assertEqual(armed_during_tail, [True],
+                         "the guard was not armed while the cleanup tail ran")
+        self.assertFalse(pc._SHUTDOWN_STATE["tearing_down"],
+                         "tearing_down stayed set after teardown, so later "
+                         "sessions would ignore every signal")
+
+    def test_signal_during_teardown_is_still_recorded(self):
+        # Value: protects=a Ctrl-C that lands inside the teardown tail being
+        # honoured as a stop request instead of vanishing; fails_when=the
+        # handler returns early while tearing_down is set without recording
+        # the request, so the loop sees no stop and opens another console
+        # right after the user asked it to stop; why_new=the early return
+        # existed before the loop did, where discarding the request was
+        # harmless because the process was exiting anyway; seam=the handler
+        # called directly with the flag set; no_claim=that the tail itself
+        # completes (the handler deliberately does not raise here)
+        pc._SHUTDOWN_STATE["tearing_down"] = True
+        pc._SHUTDOWN_STATE["signalled"] = False
+        try:
+            pc._on_signal(signal.SIGTERM, None)
+        except SystemExit as exc:
+            self.fail(f"teardown-window signal raised ({exc.code}) and would "
+                      f"abandon the cleanup tail")
+        self.assertTrue(pc._SHUTDOWN_STATE["signalled"])
+
+    def test_signal_outside_teardown_still_raises(self):
+        # Value: protects=the normal Ctrl-C path still unwinding immediately
+        # rather than waiting for the session to end; fails_when=the handler
+        # records and returns unconditionally, so a Ctrl-C during a long
+        # session does nothing until PVE happens to drop the connection;
+        # why_new=the handler grew a branch and only one side was obvious;
+        # seam=the handler called directly; no_claim=the exit code being
+        # meaningful to any consumer beyond the shell
+        pc._SHUTDOWN_STATE["tearing_down"] = False
+        pc._SHUTDOWN_STATE["signalled"] = False
+        with self.assertRaises(SystemExit) as caught:
+            pc._on_signal(signal.SIGTERM, None)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        self.assertTrue(pc._SHUTDOWN_STATE["signalled"])
 
     def _run_bridge(self, tcp, accept_fn, reader, viewer=None, recv=None):
         # recv: optional list driving tcp_to_ws (defaults to dying at once).
@@ -533,8 +667,11 @@ class BridgeSetupTests(unittest.TestCase):
                              viewer=viewer)
         viewer.terminate.assert_called_once_with()
         tcp.shutdown.assert_called()
-        # The finally must arm the teardown guard that ignores repeat signals.
-        self.assertTrue(pc._SHUTDOWN_STATE["tearing_down"])
+        # The teardown guard is per-session: it must not still be armed once
+        # the session is over, or a reconnecting launcher ignores every later
+        # signal. This is the signal-abort path; the normal-return path is
+        # pinned in test_teardown_leaves_signals_catchable_again.
+        self.assertFalse(pc._SHUTDOWN_STATE["tearing_down"])
 
     def test_viewer_death_during_accept_raises(self):
         reader = mock.Mock()
@@ -799,7 +936,7 @@ class ArgTests(unittest.TestCase):
 
     def test_insecure_flag_skips_cert_validation(self):
         # Value: protects=--insecure reaches the websocket as validate_cert=False; fails_when=the flag wiring drops and self-signed hosts cannot connect at all; why_new=the PR's headline flag had no wiring test; seam=none (mint/bridge_and_launch mocked); no_claim=none beyond protects
-        br = mock.Mock(return_value=0)
+        br = mock.Mock(return_value=(0, False))
         with mock.patch.object(pc, "mint",
                                return_value=({"port": "5900", "ticket": "T"},
                                              "PVE:cookie")), \
@@ -812,7 +949,7 @@ class ArgTests(unittest.TestCase):
 
     def test_default_validates_certificate(self):
         # Value: protects=the secure default reaches the websocket as validate_cert=True when no flags are given; fails_when=the default flips to insecure and the root cookie rides unvalidated connections; why_new=the PR's security default flip had no wiring test; seam=none; no_claim=none beyond protects
-        br = mock.Mock(return_value=0)
+        br = mock.Mock(return_value=(0, False))
         with mock.patch.object(pc, "mint",
                                return_value=({"port": "5900", "ticket": "T"},
                                              "PVE:cookie")), \
@@ -870,6 +1007,620 @@ class ArgTests(unittest.TestCase):
             pc._on_signal(15, None)  # must not raise
         finally:
             pc._SHUTDOWN_STATE["tearing_down"] = old
+            pc._SHUTDOWN_STATE["signalled"] = False
+
+
+class PumpDiscriminationTests(unittest.TestCase):
+    """Which pump stops first decides whether a session looks dropped or closed.
+
+    # Value: protects=ended_by_server being true only when PVE hung up, so the
+    # launcher retries a dropped console and leaves a dismissed one alone;
+    # fails_when=the CLOSE frame the launcher itself sends on a viewer close is
+    # read as the server dropping the session; seam=ws_connect, WsReader, the
+    # listener, Popen, and ws_send_frame mocked, with each pump's teardown
+    # observed rather than slept on; no_claim=no real PVE, websocket, or viewer
+    # behavior
+    """
+
+    def setUp(self):
+        pc._SHUTDOWN_STATE["tearing_down"] = False
+        pc._SHUTDOWN_STATE["signalled"] = False
+
+    def _settled(self, predicate, timeout=2.0):
+        """Wait for a pump to reach a visible state rather than sleeping a
+        fixed margin, so a loaded runner cannot read a flag before the pump
+        that sets it has run."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.005)
+        self.fail(f"pump did not reach the expected state within {timeout}s")
+
+    def _listener(self, tcp):
+        class Listener:
+            def bind(self, a):
+                pass
+
+            def listen(self, n):
+                pass
+
+            def getsockname(self):
+                return ("127.0.0.1", 45678)
+
+            def settimeout(self, t):
+                pass
+
+            def close(self):
+                pass
+
+            def accept(self):
+                return tcp, ("127.0.0.1", 1)
+
+        return Listener()
+
+    def test_server_hangup_reports_a_droppable_session(self):
+        # Value: protects=a PVE-side hangup being flagged for retry;
+        # fails_when=the flag is never set, or the viewer-close path also
+        # sets it; why_new=retrying is new behavior and depends entirely on
+        # this signal; seam=reader raises EOFError, recv blocks until the
+        # server pump has torn the socket down; no_claim=real PVE behavior
+        tcp = mock.Mock()
+
+        def recv(n):
+            # Stay parked until the server-side pump has run its finally, so
+            # the viewer-side pump cannot set its own flag first.
+            for _ in range(400):
+                if tcp.shutdown.call_count:
+                    raise OSError("socket torn down by the pump")
+                time.sleep(0.005)
+            raise OSError("gave up waiting")
+
+        tcp.recv.side_effect = recv
+        tcp.shutdown.side_effect = lambda *a: None
+        reader = mock.Mock()
+        reader.frame.side_effect = EOFError
+
+        def sent(sock, payload, opcode=pc._WS_OP_BINARY):
+            return None
+
+        # viewer.wait must not return before the pump has recorded the drop;
+        # the pump's finally shuts tcp, so wait for that.
+        def wait():
+            for _ in range(400):
+                if tcp.shutdown.call_count:
+                    return 0
+                time.sleep(0.005)
+            return 0
+
+        viewer_wait = wait
+        code, ended = self._run_with_wait(reader, tcp, sent, viewer_wait)
+        self.assertEqual(code, 0)
+        self.assertTrue(ended, "a server hangup must be flagged for reconnect")
+
+    def test_viewer_close_is_not_reported_as_a_server_drop(self):
+        # Value: protects=a console the user closed from being reopened, even
+        # though the launcher's own CLOSE frame makes PVE say goodbye right
+        # after; fails_when=the goodbye CLOSE frame is treated as a
+        # server-initiated drop; why_new=this is the false-positive that would
+        # make the feature feel broken; seam=recv returns EOF first, and the
+        # reader only raises once the CLOSE frame has gone out; no_claim=real
+        # viewer behavior
+        tcp = mock.Mock()
+        tcp.recv.return_value = b""   # the viewer closed its side first
+        close_sent = threading.Event()
+        reader = mock.Mock()
+
+        def frame():
+            # Deterministic ordering: the viewer-side pump sets its flag in its
+            # finally, which is what sends this CLOSE frame.
+            close_sent.wait(5)
+            raise EOFError
+
+        reader.frame.side_effect = frame
+
+        def sent(sock, payload, opcode=pc._WS_OP_BINARY):
+            if opcode == pc._WS_OP_CLOSE:
+                close_sent.set()
+
+        def wait():
+            # Both pumps must have recorded their flags before the caller
+            # reads them: close_sent says the viewer-side pump is done, and
+            # tcp.shutdown says the server-side pump ran its finally. Polling
+            # those instead of sleeping a fixed margin keeps a slow runner from
+            # reading the flags early and failing a correct implementation.
+            close_sent.wait(5)
+            self._settled(lambda: tcp.shutdown.call_count)
+            return 0
+
+        code, ended = self._run_with_wait(reader, tcp, sent, wait)
+        self.assertEqual(code, 0)
+        self.assertFalse(ended,
+                         "a viewer-initiated close must not be retried")
+
+    def test_websocket_write_failure_is_a_drop_not_a_closed_window(self):
+        # Value: protects=a console being reopened when PVE's websocket dies
+        # while the viewer is still sending keystrokes, the common shape of a
+        # proxy being disposed under a live session; fails_when=the viewer-side
+        # pump records every reason it stops as "the viewer went away", which
+        # suppresses the drop flag and leaves a dead window on screen with no
+        # reconnect; why_new=the write side of that pump is the websocket, not
+        # the viewer, so the label was wrong for the failure it actually sees;
+        # seam=recv yields data then ws_send raises, reader blocks; no_claim=an
+        # actual EPIPE from a real peer
+        tcp = mock.Mock()
+        delivered = []
+
+        def recv(n):
+            if not delivered:
+                delivered.append(1)
+                return b"\x04\x00\x00\x01"      # viewer still sending
+            for _ in range(400):
+                if tcp.shutdown.call_count:
+                    raise OSError("torn down")
+                time.sleep(0.005)
+            raise OSError("gave up")
+
+        tcp.recv.side_effect = recv
+        reader = mock.Mock()
+        close_sent = threading.Event()
+
+        def frame():
+            # Stays in its read loop until the viewer-side pump has finished
+            # recording why it stopped, which is the ordering that matters.
+            close_sent.wait(5)
+            raise EOFError
+
+        reader.frame.side_effect = frame
+
+        def sent(sock, payload, opcode=pc._WS_OP_BINARY):
+            if opcode == pc._WS_OP_BINARY:
+                raise OSError(32, "Broken pipe")   # PVE's end is gone
+            if opcode == pc._WS_OP_CLOSE:
+                close_sent.set()
+
+        def wait():
+            # close_sent is set after the drop flag is recorded, and
+            # tcp.shutdown says the server-side pump finished, so both pumps
+            # are done before the caller reads the flags.
+            close_sent.wait(5)
+            self._settled(lambda: tcp.shutdown.call_count)
+            return 0
+
+        code, ended = self._run_with_wait(reader, tcp, sent, wait)
+        self.assertEqual(code, 0)
+        self.assertTrue(ended,
+                        "a websocket write failure is the server going away")
+
+    def _run_with_wait(self, reader, tcp, sent, viewer_wait):
+        viewer = mock.Mock()
+        viewer.poll.return_value = None
+        viewer.wait.side_effect = viewer_wait
+        with mock.patch.object(pc, "ws_connect",
+                               return_value=(mock.Mock(), b"")), \
+                mock.patch.object(pc, "WsReader", return_value=reader), \
+                mock.patch.object(pc.socket, "socket",
+                                  return_value=self._listener(tcp)), \
+                mock.patch.object(pc.subprocess, "Popen", return_value=viewer), \
+                mock.patch.object(pc, "ws_send_frame", side_effect=sent), \
+                mock.patch("builtins.open", mock.mock_open()):
+            args = mock.Mock(host="h", node="n", vmid=101, viewer=None,
+                             validate_cert=True)
+            return pc.bridge_and_launch({"port": "5900",
+                                         "ticket": "PW:PVEVNC:rest"},
+                                        "cookie", args)
+
+    def test_close_frame_from_the_server_alone_is_a_drop(self):
+        # Value: protects=a server that sends a clean CLOSE frame (rather than
+        # dropping the TCP connection) being retried too; fails_when=only the
+        # EOF path sets the flag; why_new=PVE's bridge closes cleanly on a
+        # disposed websocket, which is the common drop shape; seam=reader
+        # yields a CLOSE frame then blocks; no_claim=real PVE framing
+        tcp = mock.Mock()
+
+        def recv(n):
+            for _ in range(400):
+                if tcp.shutdown.call_count:
+                    raise OSError("torn down")
+                time.sleep(0.005)
+            raise OSError("gave up")
+
+        tcp.recv.side_effect = recv
+        reader = mock.Mock()
+        frames = [(True, pc._WS_OP_CLOSE, b"")]
+
+        def frame():
+            if frames:
+                return frames.pop(0)
+            raise EOFError
+
+        reader.frame.side_effect = frame
+
+        def sent(sock, payload, opcode=pc._WS_OP_BINARY):
+            return None
+
+        def wait():
+            self._settled(lambda: tcp.shutdown.call_count)
+            return 0
+
+        _, ended = self._run_with_wait(reader, tcp, sent, wait)
+        self.assertTrue(ended)
+
+
+class SessionLoopTests(unittest.TestCase):
+    """Reconnect policy: what a dropped session and a closed window each do.
+
+    # Value: protects=the launcher re-minting a ticket after PVE drops the
+    # bridge, and NOT re-launching a console the user closed; fails_when=the
+    # ended_by_server signal is ignored or inverted, so either a dropped
+    # console sits dead on screen or a dismissed window keeps coming back;
+    # why_new=single-shot sessions were the only behavior before; seam=mint,
+    # bridge_and_launch, sleep, and signal all mocked; no_claim=no real PVE,
+    # ssh, websocket, or viewer behavior
+    """
+
+    def setUp(self):
+        pc._SHUTDOWN_STATE["tearing_down"] = False
+        pc._SHUTDOWN_STATE["signalled"] = False
+
+    def tearDown(self):
+        pc._SHUTDOWN_STATE["tearing_down"] = False
+        pc._SHUTDOWN_STATE["signalled"] = False
+
+    def _args(self, **kw):
+        args = mock.Mock(host="h", node="n", vmid=101, viewer=None,
+                         insecure=False, reconnect=True)
+        for k, v in kw.items():
+            setattr(args, k, v)
+        return args
+
+    def test_server_drop_re_mints_and_rebridges(self):
+        # Value: protects=a dropped console coming back with a freshly minted
+        # ticket rather than a dead window; fails_when=the loop returns after
+        # the first session even though ended_by_server is set; why_new=PVE
+        # drops the vncproxy websocket routinely (backups, host tasks);
+        # seam=mint/bridge counted; no_claim=that PVE will accept the retry
+        sessions = [(0, True), (0, False)]
+        captured = io.StringIO()
+        with mock.patch.object(pc, "mint",
+                               side_effect=[({"port": "5900", "ticket": "A"},
+                                             "c1"),
+                                            ({"port": "5901", "ticket": "B"},
+                                             "c2")]) as mint, \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  side_effect=sessions) as bridge, \
+                mock.patch.object(pc.time, "sleep"), \
+                contextlib.redirect_stderr(captured):
+            rc = pc.session_loop(self._args())
+        self.assertEqual(rc, 0)
+        self.assertEqual(mint.call_count, 2)
+        self.assertEqual(bridge.call_count, 2)
+        self.assertIn("reconnecting", captured.getvalue())
+        # The second session must carry the second ticket, not the first.
+        self.assertEqual(bridge.call_args_list[1].args[0]["ticket"], "B")
+
+    def test_user_closed_window_is_not_retried(self):
+        # Value: protects=a console the user dismissed staying closed;
+        # fails_when=the loop retries on any exit regardless of
+        # ended_by_server; why_new=an auto-reopening console is worse than a
+        # dead one; seam=mint counted; no_claim=none
+        with mock.patch.object(pc, "mint",
+                               return_value=({"port": "5900", "ticket": "A"},
+                                             "c1")) as mint, \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  return_value=(0, False)) as bridge:
+            rc = pc.session_loop(self._args())
+        self.assertEqual(rc, 0)
+        self.assertEqual(mint.call_count, 1)
+        self.assertEqual(bridge.call_count, 1)
+
+    def test_nonzero_exit_code_is_passed_through(self):
+        # Value: protects=the viewer's exit code reaching the caller, including
+        # the 128+N shape the wrapper produces for a signaled viewer;
+        # fails_when=the loop collapses every outcome to 0; why_new=scripts
+        # wrap this launcher and read its status; seam=none; no_claim=none
+        with mock.patch.object(pc, "mint",
+                               return_value=({"port": "5900", "ticket": "A"},
+                                             "c1")), \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  return_value=(143, False)):
+            self.assertEqual(pc.session_loop(self._args()), 143)
+
+    def _bounded_mint(self, calls, limit, first=None):
+        """A mint stub that fails loudly instead of letting a broken retry
+        bound spin forever, which would hang CI rather than report."""
+        def mint(*a):
+            calls.append(1)
+            if len(calls) > limit:
+                # Not RuntimeError/OSError: session_loop must not swallow this
+                # as a retryable reconnect failure.
+                raise AssertionError(
+                    f"session_loop exceeded {limit} mints: the retry bound is "
+                    f"not stopping the loop")
+            if first is not None:
+                return first
+            return {"port": "5900", "ticket": "T"}, "c"
+        return mint
+
+    def test_retries_are_bounded(self):
+        # Value: protects=a VM that is really gone from turning the launcher
+        # into an unbounded ssh-and-mint loop; fails_when=the attempt bound is
+        # removed or never reached; why_new=every retry costs an ssh round trip
+        # to the PVE host; seam=mint counted, sleep mocked; no_claim=the exact
+        # wall-clock cost of the bound
+        captured = io.StringIO()
+        calls = []
+        with mock.patch.object(
+                pc, "mint",
+                side_effect=self._bounded_mint(
+                    calls, pc._RECONNECT_MAX + 1)), \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  return_value=(0, True)) as bridge, \
+                mock.patch.object(pc.time, "sleep"), \
+                contextlib.redirect_stderr(captured):
+            rc = pc.session_loop(self._args())
+        self.assertEqual(bridge.call_count, pc._RECONNECT_MAX + 1)
+        self.assertIn("giving up", captured.getvalue())
+        # A give-up must not report success: the viewer exited 0 both times,
+        # and a caller cannot tell "the user closed it" from "PVE dropped it
+        # six times" off the same status.
+        self.assertEqual(rc, 1)
+
+    def test_no_reconnect_giveup_keeps_the_viewer_code(self):
+        # Value: protects=--no-reconnect reporting what the viewer reported,
+        # which is what it did before retries existed and what a caller that
+        # turned the feature off expects; fails_when=the nonzero give-up status
+        # is applied to the single-shot path too, changing a contract the flag
+        # promises not to change; why_new=the give-up branch now returns two
+        # different codes and only one was obvious; seam=bridge returning 7;
+        # no_claim=the meaning of 7 to any particular caller
+        with mock.patch.object(pc, "mint",
+                               return_value=({"port": "5900", "ticket": "A"},
+                                             "c1")), \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  return_value=(7, True)), \
+                mock.patch.object(pc.time, "sleep"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = pc.session_loop(self._args(reconnect=False))
+        self.assertEqual(rc, 7)
+
+    def test_a_long_session_restores_the_retry_budget(self):
+        # Value: protects=a console left open for hours still reconnecting the
+        # first time it genuinely needs to, since PVE ends an idle console on a
+        # roughly fifteen-minute timer and a lifetime budget would be spent on
+        # ordinary idle timeouts; fails_when=the attempt counter is never reset
+        # for a session that clearly worked; why_new=main had no retry budget to
+        # spend; seam=time.monotonic advanced per session, sleep mocked;
+        # no_claim=the exact idle timeout PVE uses
+        clock = [1_000.0]
+        seen = []
+
+        def monotonic():
+            return clock[0]
+
+        def bridge(*a):
+            # Each session "runs" past the reset floor, then the clock moves on
+            # the way a real long-lived console's would.
+            seen.append(len(seen))
+            clock[0] += pc._RECONNECT_RESET_S + 1
+            if len(seen) >= 2 * (pc._RECONNECT_MAX + 1):
+                raise SystemExit(0)
+            return 0, True
+
+        captured = io.StringIO()
+        with mock.patch.object(pc, "mint",
+                               side_effect=lambda *a: (
+                                   {"port": "5900", "ticket": "T"}, "c")), \
+                mock.patch.object(pc, "bridge_and_launch", side_effect=bridge), \
+                mock.patch.object(pc.time, "sleep"), \
+                mock.patch.object(pc.time, "monotonic", monotonic), \
+                contextlib.redirect_stderr(captured), \
+                contextlib.suppress(SystemExit):
+            pc.session_loop(self._args())
+        self.assertGreaterEqual(len(seen), 2 * (pc._RECONNECT_MAX + 1),
+                                "a working session should not drain the "
+                                "budget: the loop gave up at "
+                                f"{len(seen)} sessions")
+        self.assertNotIn("giving up", captured.getvalue())
+
+    def test_a_quick_failure_run_still_stops(self):
+        # Value: protects=the bound still stopping a VM that is really gone,
+        # where every attempt fails fast; fails_when=the reset is unconditional
+        # rather than gated on the session having run, so attempts never reaches
+        # the bound and the loop mints ssh forever; why_new=the reset is new and
+        # this is the side it must not break; seam=mint raises after the first
+        # session and is capped so a runaway loop fails rather than hanging;
+        # no_claim=the exact number of ssh round trips
+        calls = []
+
+        def mint(*a):
+            calls.append(1)
+            if len(calls) > pc._RECONNECT_MAX + 1:
+                raise AssertionError(
+                    f"session_loop exceeded {pc._RECONNECT_MAX + 1} mints: the "
+                    f"retry budget reset for a session that never ran")
+            if len(calls) == 1:
+                return {"port": "5900", "ticket": "T"}, "c"
+            raise RuntimeError("VM 101 is not running")
+
+        with mock.patch.object(pc, "mint", side_effect=mint), \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  return_value=(0, True)), \
+                mock.patch.object(pc.time, "sleep"), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(RuntimeError):
+            pc.session_loop(self._args())
+        self.assertEqual(len(calls), pc._RECONNECT_MAX + 1)
+
+    def test_first_attempt_failure_is_not_retried(self):
+        # Value: protects=a switched-off VM or a bad --vmid answering the plain
+        # one-line error: contract immediately instead of burning five retries
+        # on a mistake the user can see right away; fails_when=the loop retries
+        # the very first mint, so a typo takes ten seconds to report;
+        # why_new=the retry-on-failure path is new and this is its boundary;
+        # seam=mint counted and raising; no_claim=the exit status main maps it
+        # to
+        with mock.patch.object(pc, "mint",
+                               side_effect=RuntimeError("VM 999 does not "
+                                                        "exist")), \
+                mock.patch.object(pc, "bridge_and_launch") as bridge, \
+                mock.patch.object(pc.time, "sleep"), \
+                self.assertRaises(RuntimeError):
+            pc.session_loop(self._args())
+        self.assertEqual(bridge.call_count, 0)
+
+    def test_a_transient_reconnect_failure_costs_an_attempt(self):
+        # Value: protects=a session surviving the hiccup that dropped it, when
+        # the mint or bridge fails once on the way back; fails_when=any failure
+        # after the first session escapes to main, so one ssh blip ends the run
+        # even though the loop exists to ride it out; why_new=main had no loop
+        # to ride anything out; seam=mint succeeds, fails once, succeeds again;
+        # no_claim=that every transient failure is recoverable
+        calls = []
+
+        def mint(*a):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError("ssh: connection reset")
+            return {"port": "5900", "ticket": f"T{len(calls)}"}, "c"
+
+        # Session one drops (that is what triggers a reconnect); the reconnect's
+        # mint fails; the second attempt gets a session, which the user then
+        # closes so the loop ends.
+        captured = io.StringIO()
+        with mock.patch.object(pc, "mint", side_effect=mint), \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  side_effect=[(0, True),
+                                               (0, False)]) as bridge, \
+                mock.patch.object(pc.time, "sleep"), \
+                contextlib.redirect_stderr(captured):
+            rc = pc.session_loop(self._args())
+        self.assertEqual(rc, 0)
+        self.assertEqual(bridge.call_count, 2,
+                         "a failed reconnect should not end the run")
+        self.assertIn("reconnect failed", captured.getvalue())
+        self.assertIn("connection reset", captured.getvalue())
+
+    def test_signal_during_a_drop_stops_the_loop(self):
+        # Value: protects=Ctrl-C or SIGTERM landing while the session's own
+        # teardown tail runs ending the launcher instead of opening another
+        # console; fails_when=the handler declines to raise during teardown
+        # and also declines to record the request, so the loop sees a plain
+        # server drop and reconnects; why_new=the loop made a swallowed
+        # interrupt observable for the first time, and this drives a real
+        # signal rather than setting the flag by hand; seam=real signal
+        # delivery to this process, mint/bridge/sleep otherwise stubbed;
+        # no_claim=that the signal arrives at a specific instruction
+        pc._SHUTDOWN_STATE["signalled"] = False
+        pc._SHUTDOWN_STATE["tearing_down"] = False
+        # main() installs the handler; session_loop does not, so this test has
+        # to, or the default disposition kills the test process outright.
+        previous = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, pc._on_signal)
+
+        def bridge(vnc, ticket, a):
+            # Mirror the real finally: the ignore window is armed for the
+            # cleanup tail, so a signal that lands inside it is recorded
+            # without raising. The spin is only there to give the interpreter
+            # a few bytecodes to run the handler in, the way several cleanup
+            # syscalls would; no time.sleep, since this suite patches it.
+            pc._SHUTDOWN_STATE["tearing_down"] = True
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                for _ in range(20000):
+                    if pc._SHUTDOWN_STATE["signalled"]:
+                        break
+            finally:
+                pc._SHUTDOWN_STATE["tearing_down"] = False
+            return 143, True
+
+        signalled_seen = False
+        try:
+            with mock.patch.object(pc, "mint",
+                                   return_value=({"port": "5900",
+                                                  "ticket": "A"},
+                                                 "c1")), \
+                    mock.patch.object(pc, "bridge_and_launch",
+                                      side_effect=bridge) as br, \
+                    mock.patch.object(pc.time, "sleep"):
+                rc = pc.session_loop(self._args())
+            signalled_seen = pc._SHUTDOWN_STATE["signalled"]
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+            pc._SHUTDOWN_STATE["signalled"] = False
+            pc._SHUTDOWN_STATE["tearing_down"] = False
+        self.assertTrue(signalled_seen,
+                        "the handler did not record a teardown-window signal")
+        self.assertEqual(br.call_count, 1,
+                         "the loop reopened a console after a real SIGTERM")
+        self.assertEqual(rc, 143)
+
+    def test_signal_handler_records_the_request(self):
+        # Value: protects=the flag session_loop depends on actually being set
+        # by the handler, since tearing_down cannot serve as the proxy;
+        # fails_when=the handler raises before recording, or only sets
+        # tearing_down; why_new=the flag is new with the reconnect loop;
+        # seam=none; no_claim=real signal delivery
+        with self.assertRaises(SystemExit) as ctx:
+            pc._on_signal(signal.SIGTERM, None)
+        self.assertEqual(ctx.exception.code, 143)
+        self.assertTrue(pc._SHUTDOWN_STATE["signalled"])
+
+    def test_no_reconnect_flag_keeps_single_shot_behavior(self):
+        # Value: protects=--no-reconnect behaving as the launcher did before,
+        # one session and exit; fails_when=the flag is parsed but ignored and
+        # the loop runs anyway; why_new=some callers want the old contract;
+        # seam=bridge counted; no_claim=none
+        with mock.patch.object(pc, "mint",
+                               return_value=({"port": "5900", "ticket": "A"},
+                                             "c1")) as mint, \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  return_value=(0, True)) as bridge, \
+                mock.patch.object(pc.time, "sleep"), \
+                mock.patch.object(pc.signal, "signal"):
+            rc = pc.main(["--host", "h", "--node", "n", "--vmid", "101",
+                          "--no-reconnect"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mint.call_count, 1)
+        self.assertEqual(bridge.call_count, 1)
+
+    def test_reconnect_is_on_by_default(self):
+        # Value: protects=the new behavior being what a plain invocation gets,
+        # and --no-reconnect being what it names; fails_when=the flag's default
+        # flips, so the feature is silently off (or silently on) for everyone;
+        # why_new=main now routes through session_loop unconditionally, so a
+        # test that only checks session_loop was called cannot see the default
+        # at all; seam=the args object handed to session_loop; no_claim=that
+        # session_loop honours the flag (covered above)
+        for argv, expected in ((["--vmid", "101"], True),
+                               (["--vmid", "101", "--no-reconnect"], False)):
+            with mock.patch.object(pc, "session_loop",
+                                   return_value=0) as loop, \
+                    mock.patch.object(pc.signal, "signal"):
+                rc = pc.main(["--host", "h", "--node", "n"] + argv)
+            self.assertEqual(rc, 0)
+            self.assertEqual(loop.call_count, 1)
+            self.assertIs(loop.call_args.args[0].reconnect, expected,
+                          f"reconnect default wrong for {argv!r}")
+
+    def test_no_reconnect_means_zero_retries_in_the_loop(self):
+        # Value: protects=--no-reconnect actually bounding the loop at zero,
+        # which is where the flag is consumed; fails_when=session_loop ignores
+        # args.reconnect and always uses the module bound; why_new=the bound is
+        # derived inside the loop, so a CLI-level test alone would not catch a
+        # dropped read of the flag; seam=mint/bridge counted, sleep mocked;
+        # no_claim=none
+        args = self._args(reconnect=False)
+        with mock.patch.object(pc, "mint",
+                               return_value=({"port": "5900", "ticket": "A"},
+                                             "c1")) as mint, \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  return_value=(0, True)) as bridge, \
+                mock.patch.object(pc.time, "sleep"):
+            rc = pc.session_loop(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(mint.call_count, 1)
+        self.assertEqual(bridge.call_count, 1)
 
 
 if __name__ == "__main__":
