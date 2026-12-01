@@ -1390,8 +1390,12 @@ class InstallTests(unittest.TestCase):
         def copy2(src, dst, *a, **k):
             result = real_copy2(src, dst, *a, **k)
             state["done"] += 1
-            # Halfway through: a rebuild lands a new executable in the source.
-            if state["done"] == 2:
+            # After the first file: a rebuild lands a new executable in the
+            # source while the copy is still walking. Firing on the first copy
+            # (not the second) keeps it genuinely mid-copy on a host whose
+            # bundle has only two files, which is what a Linux build produces
+            # with no codesign to add a _CodeSignature member.
+            if state["done"] == 1:
                 with open(exe, "ab") as fh:
                     fh.write(b"// second build\n")
             return result
@@ -1405,11 +1409,13 @@ class InstallTests(unittest.TestCase):
                 k["copy_function"] = copy2
             return real_copytree(*a, **k)
 
-        # The mutation only matters if it lands before the last file is read,
-        # so the walk has to visit more than two of them.
+        # The mutation fires after the first file, so the walk has to have at
+        # least one more file to visit for the change to land mid-copy. A bundle
+        # always has Info.plist and the executable, so two is the floor.
         files = [os.path.join(dp, f) for dp, _, fs in os.walk(bundle)
                  for f in fs]
-        self.assertGreater(len(files), 2, "not enough files to mutate mid-copy")
+        self.assertGreaterEqual(len(files), 2,
+                                "a bundle must have at least two files")
         with mock.patch.object(mva.shutil, "copytree", side_effect=copytree), \
                 contextlib.redirect_stderr(io.StringIO()), \
                 self.assertRaises(mva.BundleError) as ctx:
@@ -1446,19 +1452,29 @@ class InstallTests(unittest.TestCase):
         # unguarded, so a process that fails to spawn raises OSError, main()
         # prints error: and exits 2, and a requested --install never runs even
         # though the app is already in place; why_new=check=False only covers a
-        # process that starts and exits nonzero; seam=subprocess.run patched to
-        # raise OSError, with the real install; no_claim=that registration
-        # succeeded
+        # process that starts and exits nonzero; seam=os.path.isfile forced to
+        # report lsregister present (it is absent on Linux, where _register
+        # would otherwise early-return and never reach the guarded call) and
+        # subprocess.run patched to raise, over the real install;
+        # no_claim=that registration succeeded
         bundle = mva.build_bundle(self.binary, self.tmp)
         real_run = subprocess.run
+        real_isfile = os.path.isfile
 
         def fake_run(argv, *a, **k):
             if argv and str(argv[0]).endswith("lsregister"):
                 raise OSError(2, "No such file or directory")
             return real_run(argv, *a, **k)
 
+        def fake_isfile(path):
+            # Pretend the LaunchServices helper exists so the guarded call is
+            # reached on a host that has no lsregister at all.
+            return True if str(path).endswith("lsregister") else real_isfile(path)
+
         captured = io.StringIO()
         with mock.patch.object(mva.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(mva.os.path, "isfile",
+                                  side_effect=fake_isfile), \
                 contextlib.redirect_stderr(captured):
             dest = mva.install(bundle, dest_root=self.dest_root)
         self.assertTrue(os.path.isfile(
@@ -1471,8 +1487,10 @@ class InstallTests(unittest.TestCase):
         # fails_when=the xattr probe is unguarded, so a spawn failure raises
         # OSError past the build after the swap has committed; why_new=the probe
         # runs after the point of no return, so nothing it can do justifies an
-        # error exit; seam=subprocess.run patched to raise OSError only for
-        # xattr; no_claim=that the quarantine state was determined
+        # error exit; seam=_have forced to report xattr present (it is absent on
+        # Linux, where _warn_quarantine would otherwise early-return before the
+        # guarded call) and subprocess.run patched to raise only for xattr;
+        # no_claim=that the quarantine state was determined
         real_run = subprocess.run
 
         def fake_run(argv, *a, **k):
@@ -1482,6 +1500,8 @@ class InstallTests(unittest.TestCase):
 
         captured = io.StringIO()
         with mock.patch.object(mva.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(mva, "_have",
+                                  side_effect=lambda t: t == "xattr"), \
                 contextlib.redirect_stderr(captured):
             bundle = mva.build_bundle(self.binary, self.tmp)
         self.assertTrue(os.path.isfile(
