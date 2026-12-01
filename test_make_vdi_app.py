@@ -1528,7 +1528,6 @@ class InstallTests(unittest.TestCase):
         bundle = mva.build_bundle(self.binary, self.tmp)
         with contextlib.redirect_stderr(io.StringIO()):
             first = mva.install(bundle, dest_root=self.dest_root)
-            os.utime(first, (0, 0))
         staged = os.path.join(self.dest_root, mva._scratch_name("new", 1))
         real_rename = os.rename
 
@@ -1754,11 +1753,34 @@ class InstallTests(unittest.TestCase):
         newer = os.path.join(self.dest_root, mva._scratch_name("old", 222))
         os.rename(dest, older)
         shutil.copytree(older, newer)
-        os.utime(older, (1_000_000, 1_000_000))
-        os.utime(newer, (2_000_000, 2_000_000))
+        # Drive the sweep's ordering key directly (utime cannot set ctime) so
+        # the rename that is forced to fail is the *newest* candidate on every
+        # host, not whichever one listdir happened to report first.
+        ages = {os.path.basename(older): (5_000.0, 100.0),
+                os.path.basename(newer): (1_000.0, 9_000.0)}
+        real_lstat = os.lstat
+        now = time.time()
+
+        class _St:
+            def __init__(self, real, born, mtime):
+                self._real = real
+                self.st_ctime = born
+                self.st_mtime = mtime
+                self.st_mode = real.st_mode
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        def aged_lstat(path, *a, **k):
+            real = real_lstat(path, *a, **k)
+            stamp = ages.get(os.path.basename(str(path)))
+            return real if stamp is None else _St(
+                real, now - stamp[0], now - stamp[1])
+
         captured = io.StringIO()
         with mock.patch.object(mva.os, "rename",
                                side_effect=OSError(1, "not permitted")), \
+                mock.patch.object(mva.os, "lstat", side_effect=aged_lstat), \
                 contextlib.redirect_stderr(captured):
             mva._sweep_stale(self.dest_root, dest)
         text = captured.getvalue().lower()
@@ -1877,9 +1899,16 @@ class InstallTests(unittest.TestCase):
         # which says nothing about order, so an older app is restored and the
         # newer one is deleted; why_new=two interrupted runs in a row is
         # plausible after a user retries a failing install; seam=_sweep_stale
-        # called directly with mtimes set explicitly and _pid_alive forced
-        # False, since pid 1 is launchd and would otherwise be spared as a live
-        # owner; no_claim=that either copy is the right one to keep
+        # called directly with the ordering key (st_ctime) supplied by a patched
+        # lstat and _pid_alive forced False, since pid 1 is launchd and would
+        # otherwise be spared as a live owner; no_claim=that either copy is the
+        # right one to keep
+        #
+        # The order is driven through lstat rather than os.utime because the
+        # sweep orders backups by creation time, and utime cannot set ctime.
+        # Two backups made back-to-back share a ctime at the runner's clock
+        # granularity, which would leave the choice to os.listdir order and make
+        # the assertion pass or fail on the filesystem's timestamp resolution.
         bundle = mva.build_bundle(self.binary, self.tmp)
         dest = mva.install(bundle, dest_root=self.dest_root)
         older = os.path.join(self.dest_root, mva._scratch_name("old", 999))
@@ -1892,9 +1921,34 @@ class InstallTests(unittest.TestCase):
         with open(os.path.join(newer, "Contents", "Resources", "WHICH"),
                   "w") as fh:
             fh.write("NEWER")
-        os.utime(older, (1_000_000, 1_000_000))
-        os.utime(newer, (2_000_000, 2_000_000))
+        # ctime says `newer` was moved aside last; mtime says the opposite, the
+        # way it does in a real interrupted install, where a moved-aside backup
+        # keeps whatever mtime the bundle it contains was built with. A sweep
+        # keyed on mtime therefore restores OLDER and fails here rather than
+        # merely tying on a coarse clock.
+        ages = {os.path.basename(older): (5_000.0, 100.0),
+                os.path.basename(newer): (1_000.0, 9_000.0)}
+        real_lstat = os.lstat
+        now = time.time()
+
+        class _St:
+            def __init__(self, real, born, mtime):
+                self._real = real
+                self.st_ctime = born
+                self.st_mtime = mtime
+                self.st_mode = real.st_mode
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        def aged_lstat(path, *a, **k):
+            real = real_lstat(path, *a, **k)
+            stamp = ages.get(os.path.basename(str(path)))
+            return real if stamp is None else _St(
+                real, now - stamp[0], now - stamp[1])
+
         with mock.patch.object(mva, "_pid_alive", return_value=False), \
+                mock.patch.object(mva.os, "lstat", side_effect=aged_lstat), \
                 contextlib.redirect_stderr(io.StringIO()):
             mva._sweep_stale(self.dest_root, dest)
         with open(os.path.join(dest, "Contents", "Resources", "WHICH")) as fh:
