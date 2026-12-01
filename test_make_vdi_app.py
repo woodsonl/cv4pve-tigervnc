@@ -702,13 +702,12 @@ class IconTests(unittest.TestCase):
         # seam=hand-built container with one good image then one overrunning
         # entry, both under a correct header; no_claim=that the images counted
         # are decodable
-        import struct as _struct
-        good = b"ic07" + _struct.pack(">I", 8 + 16) + b"\0" * 16
-        overrunning = b"ic08" + _struct.pack(">I", 8 + 100000)
+        good = b"ic07" + struct.pack(">I", 8 + 16) + b"\0" * 16
+        overrunning = b"ic08" + struct.pack(">I", 8 + 100000)
         payload = good + overrunning
         path = os.path.join(self.tmp, "half-written.icns")
         with open(path, "wb") as fh:
-            fh.write(b"icns" + _struct.pack(">I", 8 + len(payload)) + payload)
+            fh.write(b"icns" + struct.pack(">I", 8 + len(payload)) + payload)
         self.assertEqual(os.path.getsize(path), 8 + len(payload),
                          "the header must be truthful for this to be the "
                          "inner-entry defect rather than the header one")
@@ -1368,21 +1367,187 @@ class InstallTests(unittest.TestCase):
                         f"installed executable mode {oct(mode)} is not "
                         "runnable by the desktop user")
 
-    def test_install_leaves_an_already_runnable_executable_alone(self):
-        # Value: protects=an intentionally group-writable or otherwise unusual
-        # executable mode from being silently narrowed by the normalisation;
-        # fails_when=the normaliser chmods unconditionally; why_new=the
-        # normaliser must only widen the bits a published app needs;
-        # seam=real install of a bundle whose executable is already 0775;
-        # no_claim=that any specific mode is required
+    def test_install_strips_a_setuid_executable(self):
+        # Value: protects=/Applications from a root-placed setuid binary;
+        # install() normally runs as root, so whatever modes the source carries
+        # become modes the machine's administrator put there. build_bundle
+        # refuses to reproduce a setuid source into a bundle it copies, and the
+        # install path is the one that actually publishes; fails_when=copytree
+        # preserves 4755 and nothing strips it, so the published executable is
+        # setuid-root inside an app every local user runs; why_new=the
+        # build-side strip predates the install path's mode handling and was
+        # never mirrored there; seam=real install of a bundle whose executable
+        # was chmodded 4755, then os.stat on the installed executable;
+        # no_claim=that any bundle this tool builds is ever setuid
         bundle = mva.build_bundle(self.binary, self.tmp)
         exe = os.path.join(bundle, "Contents", "MacOS", mva.APP_NAME)
-        os.chmod(exe, 0o775)
+        os.chmod(exe, 0o4755)
         with contextlib.redirect_stderr(io.StringIO()):
             dest = mva.install(bundle, dest_root=self.dest_root)
         mode = stat.S_IMODE(os.stat(os.path.join(
             dest, "Contents", "MacOS", mva.APP_NAME)).st_mode)
-        self.assertEqual(0o775, mode)
+        self.assertEqual(0, mode & 0o7000,
+                         f"installed executable carries a setuid/setgid/sticky "
+                         f"bit: {oct(mode)}")
+        self.assertTrue(mode & stat.S_IXOTH,
+                        "stripping the setuid bit must not remove the mode a "
+                        "published app needs")
+
+    def test_install_strips_a_world_writable_resource(self):
+        # Value: protects=the bundle's own files from being rewritten by any
+        # local user; a 0666 resource inside an app in a shared location is a
+        # swap target for anything the app later reads; fails_when=copytree
+        # preserves the source's 0666 and only directories and the main
+        # executable are normalised; why_new=the mode normalisation was written
+        # for launchability (owner-only modes) and never considered modes that
+        # are too open; seam=real install of a bundle whose resource file was
+        # chmodded 0666; no_claim=that the resource is read at launch
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        res = os.path.join(bundle, "Contents", "Resources", "loose.txt")
+        with open(res, "w") as fh:
+            fh.write("x")
+        os.chmod(res, 0o0666)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dest = mva.install(bundle, dest_root=self.dest_root)
+        mode = stat.S_IMODE(os.stat(os.path.join(
+            dest, "Contents", "Resources", "loose.txt")).st_mode)
+        self.assertEqual(0, mode & (stat.S_IWGRP | stat.S_IWOTH),
+                         f"installed resource is group/world writable: "
+                         f"{oct(mode)}")
+
+    def test_install_leaves_a_normal_resource_mode_alone(self):
+        # Value: protects=an ordinary 0644 resource from being rewritten by the
+        # normalisation, which would make every install churn every file's
+        # mode; fails_when=the file pass chmods unconditionally instead of only
+        # when a dangerous bit is set; why_new=the strip has to be conditional
+        # or it becomes a mass chmod of a 175 MB bundle; seam=real install of a
+        # bundle with a 0644 resource, comparing the installed mode;
+        # no_claim=that the resource's mtime is preserved
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        res = os.path.join(bundle, "Contents", "Resources", "plain.txt")
+        with open(res, "w") as fh:
+            fh.write("x")
+        os.chmod(res, 0o0644)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dest = mva.install(bundle, dest_root=self.dest_root)
+        mode = stat.S_IMODE(os.stat(os.path.join(
+            dest, "Contents", "Resources", "plain.txt")).st_mode)
+        self.assertEqual(0o644, mode)
+
+    def test_two_failed_source_walks_do_not_publish(self):
+        # Value: protects=the mixed-generation guard from answering "nothing
+        # changed" when both of its walks fail; _source_fingerprint returns None
+        # to mean something vanished mid-walk, which is itself a change, and two
+        # walks that both fail return the same None, so a plain inequality calls
+        # them equal; fails_when=only before != after is checked, so install()
+        # publishes the staged copy with no evidence the source was stable;
+        # why_new=the guard was written against a differing pair, and the
+        # sentinel's meaning was stated in the docstring but never enforced;
+        # seam=_source_fingerprint patched to return None for both walks, over a
+        # real install; no_claim=that a real walk fails this way often
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        with mock.patch.object(mva, "_source_fingerprint",
+                               return_value=None), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(mva.BundleError) as ctx:
+            mva.install(bundle, dest_root=self.dest_root)
+        self.assertIn("changed while it was being copied", str(ctx.exception))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.dest_root, "cv4pve-vdi.app")),
+            "an install with two unreadable source walks published a bundle")
+
+    def test_a_symlink_at_the_backup_name_does_not_block_the_swap(self):
+        # Value: protects=a build or install from failing outright because a
+        # scratch backup name holds a symlink; _remove_scratch exists precisely
+        # because such an entry can never be removed by rmtree, and the swap's
+        # own cleanup used rmtree with the failure swallowed, so the link stayed
+        # and the next rename onto that name raised NotADirectoryError;
+        # fails_when=the swap clears the backup name with rmtree(ignore_errors),
+        # which does nothing to a symlink; why_new=the symlink case was solved
+        # for the sweep and for the staged name and never for the backup name;
+        # seam=_swap_in called directly with a symlink planted at the backup name
+        # and a real dest to move aside; no_claim=that anything created the link
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = os.path.join(tmp, mva._scratch_name("new"))
+            os.makedirs(staged)
+            with open(os.path.join(staged, "NEW"), "w") as fh:
+                fh.write("the new bundle")
+            dest = os.path.join(tmp, "cv4pve-vdi.app")
+            os.makedirs(dest)
+            victim = os.path.join(tmp, "victim")
+            os.makedirs(victim)
+            backup = os.path.join(tmp, mva._scratch_name("old"))
+            os.symlink(victim, backup)
+            mva._swap_in(staged, dest)
+            self.assertTrue(os.path.isfile(os.path.join(dest, "NEW")),
+                            "the swap did not publish the staged bundle")
+            self.assertTrue(os.path.isdir(victim),
+                            "clearing the backup name followed the symlink")
+            self.assertFalse(os.path.lexists(backup),
+                             "the symlinked backup name survived the swap")
+
+    def test_a_dangling_symlink_at_the_target_is_replaced(self):
+        # Value: protects=/Applications/cv4pve-vdi.app from becoming a permanent
+        # dead end; os.rename cannot replace a dangling link (ENOTDIR) while
+        # exists() answers "absent", so the move-aside is skipped and the commit
+        # rename fails the same way on every future run, and nothing in the tool
+        # ever clears it because the sweep only touches scratch names;
+        # fails_when=the swap decides on os.path.exists(dest), which answers
+        # False for a dangling link, so the blocking entry is never removed;
+        # why_new=install() already gives the staged name exactly this treatment
+        # and the target was never given it; seam=real install with a dangling
+        # link planted at the target; no_claim=that a user would put one there
+        dest = os.path.join(self.dest_root, "cv4pve-vdi.app")
+        os.symlink(os.path.join(self.tmp, "never-created"), dest)
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        with contextlib.redirect_stderr(io.StringIO()):
+            got = mva.install(bundle, dest_root=self.dest_root)
+        self.assertFalse(os.path.islink(got),
+                         "a dangling link still blocks the install target")
+        self.assertTrue(os.path.isfile(os.path.join(
+            got, "Contents", "Info.plist")))
+
+    def test_a_symlinked_executable_is_not_chmodded_through(self):
+        # Value: protects=a file outside the bundle from having its mode
+        # rewritten by an install; the executable may be a link, and chmod
+        # follows links, so normalising it would change a file the install never
+        # copied; fails_when=_normalize_executable stats and chmods the link
+        # target; why_new=the containment check that rejects an out-of-bundle
+        # executable runs after this helper, so the helper cannot rely on it;
+        # seam=_normalize_executable called directly on a bundle whose
+        # executable links to a file outside it; no_claim=that such a bundle
+        # installs (install() refuses it; this is the helper's own contract)
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        macos = os.path.join(bundle, "Contents", "MacOS")
+        outside = os.path.join(self.tmp, "outside-binary")
+        shutil.copy2(os.path.join(macos, mva.APP_NAME), outside)
+        os.chmod(outside, 0o0600)
+        os.unlink(os.path.join(macos, mva.APP_NAME))
+        os.symlink(os.path.relpath(outside, macos),
+                   os.path.join(macos, mva.APP_NAME))
+        mva._normalize_executable(bundle)
+        mode = stat.S_IMODE(os.stat(outside).st_mode)
+        self.assertEqual(0o600, mode,
+                         f"normalising a linked executable rewrote the link "
+                         f"target to {oct(mode)}")
+
+    def test_normalising_a_setuid_executable_drops_the_bit(self):
+        # Value: protects=the helper's own contract that a published executable
+        # comes out 0755 whatever it went in as, independent of who else strips
+        # the bit; install() happens to run _make_traversable first, so an
+        # install-path test cannot see this guard at all; fails_when=the helper
+        # only widens bits, so a 4755 executable stays setuid if the call order
+        # ever changes; why_new=the strip was added in two places and only the
+        # redundant one was reachable from install(); seam=_normalize_executable
+        # called directly on a bundle whose executable is 4755; no_claim=that
+        # install() relies on this rather than on _make_traversable
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        exe = os.path.join(bundle, "Contents", "MacOS", mva.APP_NAME)
+        os.chmod(exe, 0o4755)
+        mva._normalize_executable(bundle)
+        mode = stat.S_IMODE(os.stat(exe).st_mode)
+        self.assertEqual(0, mode & 0o7000, f"{oct(mode)} still carries a "
+                                           f"setuid/setgid/sticky bit")
 
     def test_a_plist_whose_root_is_not_a_dictionary_is_refused(self):
         # Value: protects=the CLI's one-line error contract from a valid plist
@@ -1789,6 +1954,50 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(older), "the older backup was deleted")
         self.assertTrue(os.path.isdir(newer), "the newer backup was deleted")
 
+    def test_sweep_removes_a_plain_file_at_a_scratch_name(self):
+        # Value: protects=a scratch name from being permanently occupied by a
+        # file the sweep cannot delete; rmtree's ignore_errors swallows its
+        # refusal silently, and a later run whose backup name collides with the
+        # survivor then fails its rename onto an existing file; a swap that
+        # moved a non-directory dest aside puts exactly this shape there;
+        # fails_when=_remove_scratch handles only links and directories and lets
+        # rmtree's no-op stand; why_new=the third kind a scratch name can hold
+        # was never enumerated; seam=_sweep_stale over a scratch-named plain
+        # file with its owner forced dead; no_claim=that the file is worthless
+        with open(os.path.join(self.dest_root,
+                               mva._scratch_name("old", 4245)), "w") as fh:
+            fh.write("not a bundle")
+        dest = os.path.join(self.dest_root, "cv4pve-vdi.app")
+        os.makedirs(dest)
+        with contextlib.redirect_stderr(io.StringIO()):
+            mva._sweep_stale(self.dest_root, dest)
+        self.assertEqual(
+            [e for e in os.listdir(self.dest_root)
+             if e.startswith(mva._SCRATCH_PREFIX)], [],
+            "a plain file at a scratch name survived the sweep")
+
+    def test_a_plain_file_at_the_target_is_replaced_and_cleaned(self):
+        # Value: protects=the destination directory from accumulating a moved-
+        # aside file that no later cleanup can delete; the swap moves whatever
+        # exists at dest aside, including a stray file, and its post-commit
+        # cleanup used rmtree, which cannot remove a file and reports nothing;
+        # fails_when=the post-commit cleanup is rmtree(ignore_errors) rather
+        # than the three-kind remover; why_new=the swap was written against dest
+        # being a bundle or nothing; seam=real install with a plain file planted
+        # at the target; no_claim=that a file at the target is common
+        dest = os.path.join(self.dest_root, "cv4pve-vdi.app")
+        with open(dest, "w") as fh:
+            fh.write("a stray file where the app belongs")
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        with contextlib.redirect_stderr(io.StringIO()):
+            got = mva.install(bundle, dest_root=self.dest_root)
+        self.assertFalse(os.path.islink(got))
+        self.assertTrue(os.path.isdir(got))
+        self.assertEqual(
+            [e for e in os.listdir(self.dest_root)
+             if e.startswith(mva._SCRATCH_PREFIX)], [],
+            "the moved-aside file was left behind under a scratch name")
+
     def test_sweep_spares_a_live_run_staging_copy(self):
         # Value: protects=a second concurrent build or install to the same
         # destination from having its in-flight staging copy deleted by the
@@ -2143,14 +2352,22 @@ class ScratchOwnershipTests(unittest.TestCase):
         # failure modes (OSError and a nonzero exit) plus an unparseable field;
         # no_claim=that ps is present on any particular system
         name, st = self._entry(offset=3600)
-        for age in (None,):
-            with mock.patch.object(mva, "_pid_alive", return_value=True), \
-                    mock.patch.object(mva, "_process_age_seconds",
-                                      return_value=age):
-                self.assertTrue(mva._entry_is_owned_by_live_run(name, st))
+        with mock.patch.object(mva, "_pid_alive", return_value=True), \
+                mock.patch.object(mva, "_process_age_seconds",
+                                  return_value=None):
+            self.assertTrue(mva._entry_is_owned_by_live_run(name, st))
+        # Each way ps can fail to answer, driven through the real lookup rather
+        # than by patching it: ps cannot start, ps exits nonzero, and ps prints
+        # something that is not an elapsed time.
         with mock.patch.object(mva.subprocess, "run",
                                side_effect=OSError(2, "no ps")):
             self.assertIsNone(mva._process_age_seconds(self.owner))
+        for proc in (subprocess.CompletedProcess(["ps"], 1, "", "bad pid"),
+                     subprocess.CompletedProcess(["ps"], 0, "howdy", "")):
+            with mock.patch.object(mva.subprocess, "run", return_value=proc):
+                self.assertIsNone(mva._process_age_seconds(self.owner),
+                                  f"ps exit {proc.returncode} "
+                                  f"{proc.stdout!r} is not an age")
 
     def test_a_pause_after_the_ps_sample_does_not_evict_a_live_owner(self):
         # Value: protects a fresh entry owned by a just-started process from
@@ -2162,7 +2379,7 @@ class ScratchOwnershipTests(unittest.TestCase):
         # ps call, so any delay between the sample and the comparison counted
         # against the owner; seam=time.time patched to advance during the ps
         # lookup, with a fresh entry and a young owner; no_claim=that real
-        # sweeps pause for five seconds
+        # sweeps pause at all
         name, _ = self._entry(offset=0)
         # The entry's creation time and the clock the code reads must be on the
         # same scale, or the comparison is between unrelated epochs and the
@@ -2175,13 +2392,16 @@ class ScratchOwnershipTests(unittest.TestCase):
             st_mtime = now
             st_mode = 0o040700
 
+        stall = 10.0
+        owner_age = 3.0
+
         def age_after_pause(pid):
             # ps samples the age as of `now`, and the sweeper then stalls before
-            # comparing. The stall must exceed age + _PID_REUSE_SLACK_S so an
-            # implementation that reads the clock *after* the stall (rather than
-            # bracketing the sample) crosses the slack and is caught.
-            clock[0] += 10.0
-            return 3.0
+            # comparing. The stall must exceed owner_age + _PID_REUSE_SLACK_S so
+            # an implementation that reads the clock *after* the stall (rather
+            # than bracketing the sample) crosses the slack and is caught.
+            clock[0] += stall
+            return owner_age
 
         with mock.patch.object(mva, "_pid_alive", return_value=True), \
                 mock.patch.object(mva, "_process_age_seconds",
@@ -2189,8 +2409,8 @@ class ScratchOwnershipTests(unittest.TestCase):
                 mock.patch.object(mva.time, "time", lambda: clock[0]):
             self.assertTrue(
                 mva._entry_is_owned_by_live_run(name, _St()),
-                "a five-second pause after the ps sample made a live owner "
-                "look recycled")
+                f"a {stall:g}s pause after the ps sample made a live owner "
+                f"look recycled")
 
     def test_a_stage_with_a_copied_mtime_is_judged_by_its_creation(self):
         # Value: protects=a live install's staging directory from being deleted

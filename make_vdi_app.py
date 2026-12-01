@@ -349,16 +349,22 @@ def _entry_is_owned_by_live_run(entry, st):
 
 
 def _remove_scratch(path):
-    """Delete a scratch entry whether it is a directory or a symlink.
+    """Delete a scratch entry whichever of the three kinds it is.
 
     shutil.rmtree refuses a symlink outright, and a symlink left at a backup
     name poisons every later sweep: it can never be removed, and once its
     target moves it becomes a dangling link that os.stat raises on. Unlinking
-    the link never touches whatever it pointed at."""
+    the link never touches whatever it pointed at. A plain file is the third
+    kind a scratch name can hold -- a swap that moved a non-directory dest
+    aside puts one there -- and rmtree's ignore_errors swallows its failure
+    silently, leaving an entry every later sweep walks past and that a future
+    rename onto the same name then fails on."""
     if os.path.islink(path):
         os.unlink(path)
-    else:
+    elif os.path.isdir(path):
         shutil.rmtree(path, ignore_errors=True)
+    elif os.path.lexists(path):
+        os.unlink(path)
 
 
 def _is_backup_name(entry):
@@ -443,11 +449,23 @@ def _swap_in(staged, dest):
     """
     backup = None
     try:
+        if os.path.islink(dest) and not os.path.exists(dest):
+            # A dangling link at the target is not a bundle, but it is also an
+            # entry os.rename cannot replace (ENOTDIR) while exists() answers
+            # "absent", so the move-aside is skipped and the commit rename then
+            # fails the same way on every future run: the target is blocked
+            # forever and nothing in the tool ever clears it, because the sweep
+            # only touches scratch names. The link points at nothing, so
+            # removing it destroys nothing.
+            os.unlink(dest)
         if os.path.exists(dest):
             backup = os.path.join(os.path.dirname(dest),
                                   _scratch_name("old"))
+            # _remove_scratch, not rmtree: a symlink at the backup name is a
+            # kind rmtree refuses, and the refusal used to be swallowed, which
+            # left the link in place for the rename below to fail on.
             with contextlib.suppress(OSError):
-                shutil.rmtree(backup, ignore_errors=True)
+                _remove_scratch(backup)
             # Inside the try: an interrupt landing right after this rename,
             # before the one below, would otherwise leave dest absent with the
             # only working copy under a scratch name and no rollback run.
@@ -473,7 +491,7 @@ def _swap_in(staged, dest):
                     + " ".join(str(rollback_exc).split()) + ")\n")
         raise
     if backup is not None:
-        shutil.rmtree(backup, ignore_errors=True)
+        _remove_scratch(backup)
 
 
 def _icon_kind(icon_src):
@@ -679,22 +697,30 @@ def build_bundle(binary, out_dir, icon_src=None, version=DEFAULT_VERSION):
 
 
 def _make_traversable(root):
-    """Give every real directory under root the 0755 a published bundle needs.
+    """Normalise what a published bundle may carry on disk.
 
-    A single chmod on the bundle root is not enough: the inner directories come
-    from os.makedirs under the caller's umask (0077 in a root shell, so 0700),
-    and on the install path copytree preserves whatever modes the source had.
-    Finder and the desktop user have to traverse Contents/MacOS to reach the
-    executable, so an owner-only inner directory makes an app that reports
-    success and then will not open. Files keep their own modes; only the
-    directory bits are normalised here, and the executable is set explicitly
-    where it is copied.
+    Every real directory gets 0755. A single chmod on the bundle root is not
+    enough: the inner directories come from os.makedirs under the caller's
+    umask (0077 in a root shell, so 0700), and on the install path copytree
+    preserves whatever modes the source had. Finder and the desktop user have
+    to traverse Contents/MacOS to reach the executable, so an owner-only inner
+    directory makes an app that reports success and then will not open.
+
+    Every regular file loses its setuid, setgid and group/other write bits.
+    build_bundle already refuses to reproduce a setuid source into the bundle
+    it copies, and --install normally runs as root, so a source carrying a
+    4755 executable or a 666 resource would otherwise be published into
+    /Applications with those bits intact: a root-placed setuid binary, or a
+    file every local user can rewrite inside an app they all execute. A
+    published app needs none of those bits on any file.
 
     Symlinks are never followed. install() copies them with symlinks=True, so a
     bundle can carry a link to a directory outside itself, and chmod follows
     links: a root-run install would otherwise widen the permissions on someone's
     private directory somewhere else on the disk, and it would do so even when
-    the install later fails and the bundle is rolled back."""
+    the install later fails and the bundle is rolled back. A symlinked file is
+    likewise left alone: its own link bits carry no mode, and chmodding through
+    it would rewrite a file outside the bundle."""
     os.chmod(root, 0o755)
     stack = [root]
     while stack:
@@ -714,19 +740,29 @@ def _make_traversable(root):
             if stat.S_ISDIR(st.st_mode):
                 os.chmod(path, 0o755)
                 stack.append(path)
+            elif stat.S_ISREG(st.st_mode) and (
+                    st.st_mode & (stat.S_ISUID | stat.S_ISGID
+                                  | stat.S_IWGRP | stat.S_IWOTH)):
+                try:
+                    os.chmod(path, st.st_mode
+                             & ~(stat.S_ISUID | stat.S_ISGID
+                                 | stat.S_IWGRP | stat.S_IWOTH))
+                except OSError:
+                    continue
 
 
 def _normalize_executable(bundle):
     """Give the bundle's main executable the 0755 a published app needs.
 
-    _make_traversable only normalises directories, so a source whose main
-    executable is owner-only (an older copy, or one unpacked under a restrictive
-    umask) installs owner-only and cannot be run by the desktop user who
-    launches it, even though the install reported success. The name comes from
-    the plist rather than APP_NAME, so a hand-assembled bundle whose executable
-    is named differently is still fixed. Best-effort on the chmod: if the file
-    is gone or unchmoddable, _require_bundle_layout (which install() runs on the
-    staged copy right after this) is the one that reports it."""
+    _make_traversable widens directories and strips dangerous bits, but it
+    never adds read or execute to a file, so a source whose main executable is
+    owner-only (an older copy, or one unpacked under a restrictive umask)
+    installs owner-only and cannot be run by the desktop user who launches it,
+    even though the install reported success. The name comes from the plist
+    rather than APP_NAME, so a hand-assembled bundle whose executable is named
+    differently is still fixed. Best-effort on the chmod: if the file is gone
+    or unchmoddable, _require_bundle_layout (which install() runs on the staged
+    copy right after this) is the one that reports it."""
     plist = os.path.join(bundle, "Contents", "Info.plist")
     try:
         with open(plist, "rb") as fh:
@@ -739,15 +775,31 @@ def _normalize_executable(bundle):
         return
     exe = os.path.join(bundle, "Contents", "MacOS", exe_name)
     try:
-        mode = os.stat(exe).st_mode
+        # lstat, not stat: if the executable is a symlink, chmod would follow it
+        # and rewrite the mode of a file outside the bundle. _require_bundle_layout
+        # rejects an executable resolving outside the bundle, but it runs after
+        # this, so the link has to be left alone here rather than chmodded
+        # through and reported only afterwards.
+        st = os.lstat(exe)
     except OSError:
         return
-    # Only widen the execute/read bits a published app needs; never touch a file
-    # that is already at least as permissive, so an intentionally 0755 or 0775
-    # executable is left exactly as it was.
-    if not (mode & stat.S_IXOTH and mode & stat.S_IROTH):
+    if stat.S_ISLNK(st.st_mode):
+        return
+    # Compare permission bits only: st_mode carries the file-type bits too, so
+    # a permission value could never equal it and the guard would chmod always.
+    mode = stat.S_IMODE(st.st_mode)
+    # Widen the read/execute bits a published app needs, and drop any setuid,
+    # setgid or sticky bit a source carried: build_bundle refuses to reproduce
+    # those into a bundle it copies, and --install runs as root, so a 4755
+    # source executable must not reach /Applications with the bit intact.
+    # Nothing is narrowed, so an intentionally 0775 file stays 0775 and a
+    # 0700 one comes up 0755, the mode build_bundle gives the executable.
+    target = (mode | stat.S_IRGRP | stat.S_IXGRP
+              | stat.S_IROTH | stat.S_IXOTH) \
+        & ~(stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
+    if target != mode:
         with contextlib.suppress(OSError):
-            os.chmod(exe, 0o755)
+            os.chmod(exe, target)
 
 
 def _warn_quarantine(bundle):
@@ -927,9 +979,14 @@ def install(bundle, dest_root=None):
         before = _source_fingerprint(bundle)
         shutil.copytree(bundle, staged, symlinks=True)
         after = _source_fingerprint(bundle)
-        if before != after:
-            # The staged copy is a mix of two source generations, so the plist
-            # may not describe the executable beside it. Refusing is the only
+        if before is None or after is None or before != after:
+            # None is itself the "changed underneath us" answer (something
+            # vanished mid-walk), and two walks that both vanish can return the
+            # same None, so the sentinel has to be refused by name: a plain
+            # inequality would call two failed walks equal and publish exactly
+            # the mixed-generation bundle the comparison exists to catch. The
+            # staged copy is a mix of two source generations, so the plist may
+            # not describe the executable beside it. Refusing is the only
             # honest option: the mixed bytes are already copied and there is no
             # way to tell which file came from which build.
             raise BundleError(
@@ -939,13 +996,18 @@ def install(bundle, dest_root=None):
         # copytree preserves the source's modes, so a bundle that was never
         # published through build_bundle (an older copy, or one unpacked from
         # an archive with a restrictive umask) would install owner-only.
+        # _make_traversable also strips setuid/setgid/other-writable from every
+        # file, which is the point on this path: --install normally runs as
+        # root, so a source carrying a 4755 binary would otherwise be published
+        # into /Applications with the bit intact.
         _make_traversable(staged)
-        # _make_traversable only touches directories. A source whose main
-        # executable is 0700 passes the source-side runnable check when root
-        # runs the install (root can always execute it), copytree preserves the
-        # 0700, and the published app would then be unrunnable by the desktop
-        # user who actually launches it. Normalise the staged executable to the
-        # same 0755 build_bundle gives it.
+        # _make_traversable widens directories and strips dangerous bits but
+        # never adds read or execute to a file. A source whose main executable
+        # is 0700 passes the source-side runnable check when root runs the
+        # install (root can always execute it), copytree preserves the 0700, and
+        # the published app would then be unrunnable by the desktop user who
+        # actually launches it. Normalise the staged executable to the same 0755
+        # build_bundle gives it.
         _normalize_executable(staged)
         # Validate the copy that is about to replace the installed app, not just
         # the source we checked before copying. If the executable was removed
