@@ -111,6 +111,17 @@ def _check_version(version):
     return version
 
 
+def _release_version(version):
+    """The value for CFBundleShortVersionString.
+
+    Apple defines that key as three period-separated integers, so an accepted
+    short form like `1` or `1.8` is padded out rather than written as-is and
+    then misread. CFBundleVersion has no such limit and keeps the input."""
+    parts = version.split(".")
+    parts += ["0"] * (3 - len(parts))
+    return ".".join(parts)
+
+
 def plist_dict(version, has_icon=True):
     """Build the Info.plist mapping. CFBundleIconFile is only present when an
     icon was actually bundled: LaunchServices falls back to the generic icon
@@ -123,7 +134,7 @@ def plist_dict(version, has_icon=True):
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": version,
+        "CFBundleShortVersionString": _release_version(version),
         "CFBundleVersion": version,
         "LSMinimumSystemVersion": "11.0",
         "NSHighResolutionCapable": True,
@@ -176,10 +187,13 @@ def _owner_pid(entry):
     CLI's error contract: str.isdigit() is True for non-ASCII digits like a
     superscript two, so an unguarded int() raises ValueError, and a tag above
     the pid ceiling makes os.kill raise OverflowError. Neither is a BundleError
-    or OSError, so either would escape main() as a traceback. The no-suffix rule
-    is what keeps cv4pve-vdi.app.swap.old.4242.saved, a name this tool never
-    writes, from being claimed and deleted; only `stage` may carry a tail,
-    because tempfile.mkdtemp appends its own."""
+    or OSError, so either would escape main() as a traceback. The suffix rule
+    runs both ways: `old` and `new` must end at the pid, so
+    cv4pve-vdi.app.swap.old.4242.saved, a name this tool never writes, is not
+    claimed and deleted; `stage` must carry a suffix, because the only stage
+    this tool makes is a tempfile directory whose name is the pid plus
+    tempfile's own tail. A bare cv4pve-vdi.app.swap.stage.4242 is therefore not
+    ours either, and the sweep leaves it alone."""
     rest = entry[len(_SCRATCH_PREFIX):] if entry.startswith(
         _SCRATCH_PREFIX) else None
     if rest is None or not rest.startswith(_SCRATCH_MARK):
@@ -189,8 +203,10 @@ def _owner_pid(entry):
         if not rest.startswith(kind + "."):
             continue
         tail = rest[len(kind) + 1:]
-        tag = tail.split(".", 1)[0]
-        if kind != "stage" and tag != tail:
+        tag, _, suffix = tail.partition(".")
+        if kind != "stage" and suffix:
+            return None
+        if kind == "stage" and not suffix:
             return None
         if tag.isascii() and tag.isdigit():
             pid = int(tag)
@@ -282,16 +298,26 @@ def _parse_etime(text):
     return days * 86400 + seconds
 
 
-def _entry_is_owned_by_live_run(entry, path):
+def _entry_is_owned_by_live_run(entry, st):
     """Whether a scratch entry belongs to a run of this tool that is still
     alive, i.e. the entry is in flight and must be left alone.
 
     A live pid alone is not enough. If the process with that pid started after
-    the entry was written, the pid was recycled and the entry is an orphan, so
+    the entry was created, the pid was recycled and the entry is an orphan, so
     the sweep is free to reclaim or restore it. That distinction is what lets a
     rewrap recover an executable sitting in an orphaned backup instead of
     failing "binary not found" forever while some unrelated process happens to
     hold the number.
+
+    st is the caller's lstat of the entry, passed in so the decision and the
+    caller's own use of the entry rest on one lookup. The creation time is
+    st_ctime, not st_mtime: install() stages its copy with copytree, which
+    copies the source bundle's mtime onto the stage, so a stage built from a
+    day-old bundle would look a day older than the run that made it and the
+    sweep would delete a live install's staging directory out from under it.
+    ctime is set when the entry appears in the directory and copytree cannot
+    write it, which makes it the only timestamp here that means "this run
+    created this".
 
     Returns a bool. Callers evaluate it once per entry per sweep and reuse the
     answer: asking twice lets the owner die in between, which would leave a
@@ -302,21 +328,24 @@ def _entry_is_owned_by_live_run(entry, path):
         return False
     if not _pid_alive(owner):
         return False
-    try:
-        born = os.lstat(path).st_mtime
-    except OSError:
-        # The entry vanished; treat it as live so this sweep leaves it alone.
-        return True
+    born = st.st_ctime
+    # ps reports the age as of the moment it samples, so bracket the call: the
+    # owner's start time is only known to lie within
+    # [t_before - age, t_after - age]. Deriving the entry's age at some later
+    # instant would let a pause between the sample and the comparison inflate
+    # the difference and make a live owner look recycled.
+    t_before = time.time()
     age = _process_age_seconds(owner)
     if age is None:
         # Cannot tell; spare it. Leaving litter behind is the safe error.
         return True
-    # A live owner started before it wrote this entry, so it is always at least
-    # as old as the entry. A process *younger* than the entry, by more than the
-    # slack that absorbs ps's one-second granularity, is a recycled pid and the
-    # entry is an orphan. Getting this direction wrong would delete a live run's
-    # backup, which is the failure the whole check exists to prevent.
-    return (time.time() - born) - age <= _PID_REUSE_SLACK_S
+    # A live owner started before it created this entry, so it is always at
+    # least as old as the entry. Call the pid recycled only when even the
+    # *oldest* reading of the owner's start time postdates the entry by more
+    # than the slack that absorbs ps's one-second granularity. Ambiguity goes
+    # to "live", because the failure this guards is deleting a running install's
+    # only copy of the previous app.
+    return (t_before - age) - born <= _PID_REUSE_SLACK_S
 
 
 def _remove_scratch(path):
@@ -366,14 +395,16 @@ def _sweep_stale(parent, dest=None):
             st = os.lstat(path)
         except OSError:
             continue
-        owned = _entry_is_owned_by_live_run(entry, path)
+        owned = _entry_is_owned_by_live_run(entry, st)
         live[entry] = owned
         if owned or not _is_backup_name(entry):
             continue
         # The lstat is a second lookup after listdir, so the entry can vanish or
         # be a dangling symlink by the time it is used. Such a candidate is
-        # simply not a restore source; ordering the rest by mtime still works.
-        backups.append((st.st_mtime, entry))
+        # simply not a restore source; ordering the rest by creation time still
+        # works, and ctime is the one that says when the entry actually appeared
+        # (a moved-aside backup keeps whatever mtime its bundle carried).
+        backups.append((st.st_ctime, entry))
     backups.sort(reverse=True)
     keep = set()
     if dest is not None and backups and not os.path.exists(dest):
@@ -685,6 +716,40 @@ def _make_traversable(root):
                 stack.append(path)
 
 
+def _normalize_executable(bundle):
+    """Give the bundle's main executable the 0755 a published app needs.
+
+    _make_traversable only normalises directories, so a source whose main
+    executable is owner-only (an older copy, or one unpacked under a restrictive
+    umask) installs owner-only and cannot be run by the desktop user who
+    launches it, even though the install reported success. The name comes from
+    the plist rather than APP_NAME, so a hand-assembled bundle whose executable
+    is named differently is still fixed. Best-effort on the chmod: if the file
+    is gone or unchmoddable, _require_bundle_layout (which install() runs on the
+    staged copy right after this) is the one that reports it."""
+    plist = os.path.join(bundle, "Contents", "Info.plist")
+    try:
+        with open(plist, "rb") as fh:
+            info = plistlib.load(fh)
+    except (OSError, ValueError, ExpatError):
+        return
+    exe_name = info.get("CFBundleExecutable") if isinstance(info, dict) else None
+    if not isinstance(exe_name, str) or not exe_name \
+            or os.path.basename(exe_name) != exe_name:
+        return
+    exe = os.path.join(bundle, "Contents", "MacOS", exe_name)
+    try:
+        mode = os.stat(exe).st_mode
+    except OSError:
+        return
+    # Only widen the execute/read bits a published app needs; never touch a file
+    # that is already at least as permissive, so an intentionally 0755 or 0775
+    # executable is left exactly as it was.
+    if not (mode & stat.S_IXOTH and mode & stat.S_IROTH):
+        with contextlib.suppress(OSError):
+            os.chmod(exe, 0o755)
+
+
 def _warn_quarantine(bundle):
     # A quarantined source (a binary downloaded rather than built here) makes
     # Gatekeeper prompt on every launch, which is the friction this bundle
@@ -719,9 +784,10 @@ def _require_bundle_layout(bundle):
     directory or a half-copied bundle would be published and reported as
     success, leaving the user with an app that has no Info.plist and nothing to
     execute. The check is the minimum that makes the thing launchable: a plist
-    that parses, and the executable it names present and runnable. It is
-    deliberately not a check that this tool built the bundle, so an older build
-    or a hand-assembled one still installs."""
+    that parses to a mapping, and the executable it names present, runnable, and
+    actually part of the bundle. It is deliberately not a check that this tool
+    built the bundle, so an older build or a hand-assembled one still installs.
+    """
     plist = os.path.join(bundle, "Contents", "Info.plist")
     # plistlib raises InvalidFileException (a ValueError) for bytes that are not
     # a plist at all and ExpatError (not a ValueError) for truncated XML, so both
@@ -735,13 +801,38 @@ def _require_bundle_layout(bundle):
     except (ValueError, ExpatError) as exc:
         raise BundleError(f"source bundle has an unreadable Info.plist "
                           f"({exc}): {bundle}")
+    if not isinstance(info, dict):
+        # A plist holding an array or a scalar is valid plist data and loads
+        # fine, and info.get() would then raise AttributeError, which is neither
+        # a BundleError nor an OSError and so would escape main() as a traceback.
+        raise BundleError(
+            f"source bundle's Info.plist is not a dictionary "
+            f"({type(info).__name__}): {plist}")
     exe_name = info.get("CFBundleExecutable")
     if not isinstance(exe_name, str) or not exe_name:
         raise BundleError(
             f"source bundle's Info.plist names no CFBundleExecutable: {plist}")
+    if os.path.basename(exe_name) != exe_name:
+        # os.path.join throws away Contents/MacOS when the name is absolute, and
+        # a name with separators can point outside the bundle, so the validator
+        # would be checking a file the bundle does not contain.
+        raise BundleError(
+            "source bundle's CFBundleExecutable must be a bare filename, not "
+            f"{exe_name!r}: {plist}")
     exe = os.path.join(bundle, "Contents", "MacOS", exe_name)
     if not os.path.isfile(exe):
         raise BundleError(f"source bundle is missing its executable: {exe}")
+    # A symlink is allowed (some bundles link the launcher), but it has to land
+    # inside the bundle: copytree copies links as links, so one pointing
+    # elsewhere would leave the published app depending on a path that install
+    # never copied.
+    real_exe = os.path.realpath(exe)
+    real_bundle = os.path.realpath(bundle)
+    if not (real_exe == real_bundle
+            or real_exe.startswith(real_bundle + os.sep)):
+        raise BundleError(
+            f"source bundle's executable resolves outside the bundle: {exe} -> "
+            f"{real_exe}")
     if not os.access(exe, os.X_OK):
         raise BundleError(f"source bundle's executable is not runnable: {exe}")
 
@@ -849,6 +940,19 @@ def install(bundle, dest_root=None):
         # published through build_bundle (an older copy, or one unpacked from
         # an archive with a restrictive umask) would install owner-only.
         _make_traversable(staged)
+        # _make_traversable only touches directories. A source whose main
+        # executable is 0700 passes the source-side runnable check when root
+        # runs the install (root can always execute it), copytree preserves the
+        # 0700, and the published app would then be unrunnable by the desktop
+        # user who actually launches it. Normalise the staged executable to the
+        # same 0755 build_bundle gives it.
+        _normalize_executable(staged)
+        # Validate the copy that is about to replace the installed app, not just
+        # the source we checked before copying. If the executable was removed
+        # from the source after that early check, both fingerprints describe the
+        # same incomplete tree and the comparison passes; re-checking the staged
+        # copy is what keeps a bundle with no executable from being published.
+        _require_bundle_layout(staged)
         _swap_in(staged, dest)
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)

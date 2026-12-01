@@ -120,6 +120,27 @@ def _live_owner_pids(*pids):
     return manager()
 
 
+def _set_exe_name(bundle, name):
+    """Rewrite the bundle's Info.plist CFBundleExecutable to `name`."""
+    plist = os.path.join(bundle, "Contents", "Info.plist")
+    with open(plist, "rb") as fh:
+        info = plistlib.load(fh)
+    info["CFBundleExecutable"] = name
+    with open(plist, "wb") as fh:
+        plistlib.dump(info, fh)
+
+
+def _exe_links_out(bundle):
+    """Replace the bundle's executable with a relative link to a file outside
+    the bundle, which is the shape copytree preserves as a link."""
+    macos = os.path.join(bundle, "Contents", "MacOS")
+    outside = os.path.join(os.path.dirname(bundle), "stray-binary")
+    shutil.copy2(os.path.join(macos, "cv4pve-vdi"), outside)
+    os.unlink(os.path.join(macos, "cv4pve-vdi"))
+    os.symlink(os.path.relpath(outside, macos),
+               os.path.join(macos, "cv4pve-vdi"))
+
+
 def _fake_icns(path, payload=None):
     """A structurally valid ICNS: magic, a matching length, and one image
     representation. The default payload is a single ic07 (128px) entry with a
@@ -267,10 +288,14 @@ class PlistTests(unittest.TestCase):
         # which is a weaker property than the plist being correct;
         # seam=plist_dict called directly; no_claim=that LaunchServices renders
         # any particular valid version in any particular way
-        for good in ("1.8.0", "9.9.9", "1", "1.8", "0.0.1"):
+        # CFBundleVersion keeps the input verbatim; CFBundleShortVersionString is
+        # Apple's three-component release key, so a short form is padded out.
+        for good, short in (("1.8.0", "1.8.0"), ("9.9.9", "9.9.9"),
+                            ("1", "1.0.0"), ("1.8", "1.8.0"),
+                            ("0.0.1", "0.0.1")):
             d = mva.plist_dict(good)
             self.assertEqual(d["CFBundleVersion"], good)
-            self.assertEqual(d["CFBundleShortVersionString"], good)
+            self.assertEqual(d["CFBundleShortVersionString"], short)
         for bad in ("1.8.0-beta", "v1.8.0", "1.8.0.1", "", " ", "1..8",
                     "1.8.", "1 . 8", "\u0661.8.0", "1.0\x01"):
             with self.assertRaises(mva.BundleError, msg=repr(bad)):
@@ -988,13 +1013,17 @@ class InstallTests(unittest.TestCase):
             "cv4pve-vdi.app." + mark + "old.-1",
             "cv4pve-vdi.app." + mark + "old.",
             "cv4pve-vdi.app." + mark + "old.4242x",
-            # A digit tag with a tail: only `stage` may carry one, because only
-            # stage is built by mkdtemp. These are the rows the digit check
-            # cannot answer on its own.
+            # The suffix rule runs both ways. A digit tag with a tail on old/new
+            # is not a name this tool writes; a bare stage.<pid> with no tail is
+            # also not one, because the only stage this tool makes is a tempfile
+            # directory whose name always carries tempfile's suffix. These are
+            # the rows the digit check cannot answer on its own.
             "cv4pve-vdi.app." + mark + "old.4242.saved",
             "cv4pve-vdi.app." + mark + "old.4242.1",
             "cv4pve-vdi.app." + mark + "new.1.bak",
             "cv4pve-vdi.app." + mark + "new.99999.old",
+            "cv4pve-vdi.app." + mark + "stage.4242",
+            "cv4pve-vdi.app." + mark + "stage.4242.",
             "cv4pve-vdi.app." + mark,
             "SomeApp.app." + mark + "old.4242",
             "notes.app.old.1",
@@ -1026,11 +1055,16 @@ class InstallTests(unittest.TestCase):
         # each kind fed straight back into the predicate; no_claim=that the names
         # are unique across concurrent runs
         for kind in mva._SCRATCH_KINDS:
+            # Feed the predicate the shape the writer actually emits. For stage
+            # that is the pid plus tempfile's own suffix (build_bundle passes
+            # prefix=_scratch_name("stage") + "." to TemporaryDirectory), so a
+            # bare stage.<pid> is not a name this tool writes and must not be
+            # recognised.
             name = mva._scratch_name(kind)
+            if kind == "stage":
+                name = name + ".ab12cd34"
             self.assertEqual(os.getpid(), mva._owner_pid(name), name)
             self.assertTrue(mva._is_scratch_name(name), name)
-            self.assertEqual(mva._scratch_name(kind, 4242).rsplit(".", 1)[1],
-                             "4242")
         self.assertTrue(mva._is_backup_name(mva._scratch_name("old")))
         # tempfile appends its own tail to the stage prefix; that must not break
         # recognition, since the stage is the one name built by mkdtemp.
@@ -1041,25 +1075,28 @@ class InstallTests(unittest.TestCase):
         # Value: protects=the sweep from dying partway when an entry it listed
         # is gone by the time it stats it, which is what happens when a
         # concurrent run finishes its swap, or when a scratch-named symlink
-        # dangles; fails_when=the mtime sort key calls os.stat unguarded, so
-        # FileNotFoundError escapes the sweep and, on the build path, out of
-        # main() as a traceback; why_new=the sweep lists a directory it does not
-        # own and then acts on the listing; seam=os.stat patched to fail for one
-        # named entry while the sweep runs for real; no_claim=that the vanished
-        # entry is cleaned up by anyone in particular
+        # dangles; fails_when=the sweep's lstat is unguarded, so FileNotFoundError
+        # escapes the sweep and, on the build path, out of main() as a traceback;
+        # why_new=the sweep lists a directory it does not own and then acts on the
+        # listing; seam=os.lstat patched to fail for one named entry (the lookup
+        # the sweep actually performs) while the sweep runs for real;
+        # no_claim=that the vanished entry is cleaned up by anyone in particular
         gone = os.path.join(self.dest_root, mva._scratch_name("old", 4242))
         keep = os.path.join(self.dest_root, mva._scratch_name("old", 4243))
         os.makedirs(gone)
         os.makedirs(keep)
+        # A sentinel so the assertion can tell *which* backup landed at dest.
+        with open(os.path.join(keep, "SURVIVOR"), "w") as fh:
+            fh.write("the entry whose lstat succeeded")
         dest = os.path.join(self.dest_root, "nothing.app")
-        real_stat = os.stat
+        real_lstat = os.lstat
 
-        def flaky_stat(path, *a, **k):
-            if os.path.basename(path) == os.path.basename(gone):
+        def flaky_lstat(path, *a, **k):
+            if os.path.basename(str(path)) == os.path.basename(gone):
                 raise FileNotFoundError(2, "no such file", str(path))
-            return real_stat(path, *a, **k)
+            return real_lstat(path, *a, **k)
 
-        with mock.patch.object(mva.os, "stat", side_effect=flaky_stat), \
+        with mock.patch.object(mva.os, "lstat", side_effect=flaky_lstat), \
                 contextlib.redirect_stderr(io.StringIO()):
             try:
                 mva._sweep_stale(self.dest_root, dest)
@@ -1067,10 +1104,12 @@ class InstallTests(unittest.TestCase):
                 self.fail(f"sweep propagated {type(exc).__name__}: {exc}")
         # The surviving candidate still has to be acted on. With nothing at dest
         # it is restored there, which is only reachable if the sweep got past the
-        # entry whose stat failed.
+        # entry whose lstat failed. Assert the survivor, not the vanished one.
         self.assertTrue(os.path.isdir(dest),
                         "the sweep stopped at the vanished entry and never "
                         "handled the remaining candidate")
+        self.assertIn("SURVIVOR", os.listdir(dest),
+                      "the entry restored to dest was not the surviving backup")
 
     def test_human_numbered_backup_is_not_scratch(self):
         # Value: protects=cv4pve-vdi.app.old.1 and .old.2, the names a person
@@ -1306,6 +1345,157 @@ class InstallTests(unittest.TestCase):
         with self.assertRaises(mva.BundleError) as ctx:
             mva.install(bundle, dest_root=self.dest_root)
         self.assertIn("executable", str(ctx.exception))
+
+    def test_install_makes_an_owner_only_executable_runnable(self):
+        # Value: protects=the desktop user from an app that reports a successful
+        # install and then will not launch, when the source bundle's main
+        # executable is owner-only; fails_when=_make_traversable normalises only
+        # directories and copytree preserves the 0700 file mode, so the published
+        # executable stays unrunnable for anyone but the installer;
+        # why_new=the source-side runnable check passes for root, which is who
+        # normally runs --install, so nothing else noticed the mode;
+        # seam=real install of a bundle whose executable was chmodded 0700, then
+        # os.stat on the installed executable; no_claim=that the file's other
+        # bits are preserved
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        exe = os.path.join(bundle, "Contents", "MacOS", mva.APP_NAME)
+        os.chmod(exe, 0o700)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dest = mva.install(bundle, dest_root=self.dest_root)
+        mode = stat.S_IMODE(os.stat(os.path.join(
+            dest, "Contents", "MacOS", mva.APP_NAME)).st_mode)
+        self.assertTrue(mode & stat.S_IXOTH and mode & stat.S_IROTH,
+                        f"installed executable mode {oct(mode)} is not "
+                        "runnable by the desktop user")
+
+    def test_install_leaves_an_already_runnable_executable_alone(self):
+        # Value: protects=an intentionally group-writable or otherwise unusual
+        # executable mode from being silently narrowed by the normalisation;
+        # fails_when=the normaliser chmods unconditionally; why_new=the
+        # normaliser must only widen the bits a published app needs;
+        # seam=real install of a bundle whose executable is already 0775;
+        # no_claim=that any specific mode is required
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        exe = os.path.join(bundle, "Contents", "MacOS", mva.APP_NAME)
+        os.chmod(exe, 0o775)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dest = mva.install(bundle, dest_root=self.dest_root)
+        mode = stat.S_IMODE(os.stat(os.path.join(
+            dest, "Contents", "MacOS", mva.APP_NAME)).st_mode)
+        self.assertEqual(0o775, mode)
+
+    def test_a_plist_whose_root_is_not_a_dictionary_is_refused(self):
+        # Value: protects=the CLI's one-line error contract from a valid plist
+        # that is not a mapping; fails_when=the loader's result is used with
+        # .get() unconditionally, so an array or scalar plist raises
+        # AttributeError, which is neither a BundleError nor an OSError and so
+        # escapes main() as a traceback; why_new=the layout check was written to
+        # catch a missing or unparseable plist, not a well-formed wrong-shaped
+        # one; seam=_require_bundle_layout called directly on a bundle whose
+        # Info.plist was replaced with an array; no_claim=that any particular
+        # non-mapping shape is common
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        plist = os.path.join(bundle, "Contents", "Info.plist")
+        with open(plist, "wb") as fh:
+            plistlib.dump([], fh)
+        with self.assertRaises(mva.BundleError) as ctx:
+            mva._require_bundle_layout(bundle)
+        self.assertIn("not a dictionary", str(ctx.exception))
+
+    def test_an_executable_that_resolves_outside_the_bundle_is_refused(self):
+        # Value: protects=the published app from depending on a file the install
+        # never copied; fails_when=os.path.join discards Contents/MacOS for an
+        # absolute CFBundleExecutable and a relative link is checked only at the
+        # source, so the validator approves an executable outside the bundle;
+        # why_new=the layout check trusted the plist's name to be a filename;
+        # seam=_require_bundle_layout called directly on a bundle whose
+        # CFBundleExecutable is absolute, and on one whose executable symlinks
+        # out of the bundle; no_claim=that a bundle would actually launch with
+        # such a plist
+        for label, mutate in (
+            ("absolute name", lambda b: _set_exe_name(b, "/bin/sh")),
+            ("link out of the bundle", _exe_links_out),
+        ):
+            bundle = mva.build_bundle(self.binary, self.tmp)
+            mutate(bundle)
+            with self.assertRaises(mva.BundleError, msg=label) as ctx:
+                mva._require_bundle_layout(bundle)
+            self.assertTrue("bare filename" in str(ctx.exception)
+                            or "outside the bundle" in str(ctx.exception),
+                            str(ctx.exception))
+
+    def test_an_absolute_executable_path_inside_the_bundle_is_refused(self):
+        # Value: protects=the published app from a plist whose
+        # CFBundleExecutable is an absolute path, which the containment check
+        # alone would pass when that path happens to point at a bundled file;
+        # fails_when=only containment is checked, so
+        # CFBundleExecutable=/abs/bundle/Contents/MacOS/cv4pve-vdi is accepted
+        # even though the key is defined as a filename relative to
+        # Contents/MacOS and LaunchServices will not resolve it;
+        # why_new=containment looks sufficient and is not, for this one shape;
+        # seam=_require_bundle_layout called directly with the bundle's own
+        # absolute executable path as CFBundleExecutable; no_claim=that macOS
+        # rejects such a plist at load time (this is about the key's contract)
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        exe = os.path.join(bundle, "Contents", "MacOS", mva.APP_NAME)
+        _set_exe_name(bundle, exe)
+        self.assertTrue(os.path.isfile(exe))
+        with self.assertRaises(mva.BundleError) as ctx:
+            mva._require_bundle_layout(bundle)
+        self.assertIn("bare filename", str(ctx.exception))
+
+    def test_a_link_to_a_bundled_file_still_installs(self):
+        # Value: protects=the legitimate bundle that links its launcher to
+        # another file inside the same bundle; fails_when=the containment check
+        # rejects every symlink rather than only ones leaving the bundle;
+        # why_new=the fix for the outside-the-bundle case could easily have been
+        # "no symlinks"; seam=real install of a bundle whose executable is a
+        # relative link to a sibling inside Contents/MacOS; no_claim=that macOS
+        # launches such a bundle
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        macos = os.path.join(bundle, "Contents", "MacOS")
+        real = os.path.join(macos, "cv4pve-vdi.real")
+        os.rename(os.path.join(macos, mva.APP_NAME), real)
+        os.symlink("cv4pve-vdi.real", os.path.join(macos, mva.APP_NAME))
+        with contextlib.redirect_stderr(io.StringIO()):
+            dest = mva.install(bundle, dest_root=self.dest_root)
+        self.assertTrue(os.path.isfile(os.path.join(
+            dest, "Contents", "MacOS", mva.APP_NAME)))
+
+    def test_an_executable_removed_after_the_source_check_is_not_published(self):
+        # Value: protects=the installed app from being replaced by a copy with
+        # no executable, when the source loses that file between the early layout
+        # check and the copy; fails_when=only the source is validated, so both
+        # fingerprints describe the same incomplete tree, the change check
+        # passes, and the broken copy is swapped in; why_new=the source check and
+        # the copy are separate steps with a window between them;
+        # seam=shutil.copytree patched to delete the source executable after
+        # copying, over a real install; no_claim=that a race is the only way to
+        # reach this state
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        exe = os.path.join(bundle, "Contents", "MacOS", mva.APP_NAME)
+        real_sweep = mva._sweep_stale
+
+        def sweep_then_break(parent, dest=None):
+            # _sweep_stale runs after install()'s source layout check and
+            # before the first fingerprint, so removing the executable here
+            # puts both fingerprints on the same (now incomplete) tree: the
+            # change check passes and only the staged-copy validation can stop
+            # the broken publish.
+            result = real_sweep(parent, dest)
+            with contextlib.suppress(OSError):
+                os.unlink(exe)
+            return result
+
+        with mock.patch.object(mva, "_sweep_stale",
+                               side_effect=sweep_then_break), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(mva.BundleError) as ctx:
+            mva.install(bundle, dest_root=self.dest_root)
+        self.assertIn("executable", str(ctx.exception))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.dest_root, "cv4pve-vdi.app")),
+            "a bundle with no executable was published")
 
     def test_destination_inside_the_source_bundle_is_refused(self):
         # Value: protects=the disk from filling up when dest_root is somewhere
@@ -1838,13 +2028,24 @@ class ScratchOwnershipTests(unittest.TestCase):
         self.owner = _fixture_pid(7)
 
     def _entry(self, kind="old", offset=0, pid=None):
+        """A scratch entry name plus a stat whose ctime is `offset` seconds
+        old. The ownership decision reads st_ctime, so the test controls that
+        directly rather than through the filesystem (utime cannot set ctime)."""
         name = mva._scratch_name(kind, pid if pid is not None else self.owner)
+        if kind == "stage":
+            # stage names must carry tempfile's suffix to be recognised; the
+            # helper is only used for old/new here, but keep it honest.
+            name = name + ".abcdef"
         path = os.path.join(self.tmp, name)
         os.makedirs(path)
-        if offset:
-            when = time.time() - offset
-            os.utime(path, (when, when))
-        return name, path
+        when = time.time() - offset
+        st = os.lstat(path)
+
+        class _St:
+            st_ctime = when
+            st_mtime = when
+            st_mode = st.st_mode
+        return name, _St()
 
     def test_a_live_owner_younger_than_its_entry_is_a_recycled_pid(self):
         # Value: protects=a rewrap from failing forever because some unrelated
@@ -1854,13 +2055,13 @@ class ScratchOwnershipTests(unittest.TestCase):
         # unreachable; why_new=the ownership check predates the age check, and
         # a live pid was taken as proof of a live run; seam=_entry_is_owned_by_live_run
         # called directly with both halves of liveness mocked and the entry's
-        # mtime set by hand; no_claim=that the sweep then restores it (covered
+        # ctime set by hand; no_claim=that the sweep then restores it (covered
         # by the restore tests)
-        name, path = self._entry(offset=3600)
+        name, st = self._entry(offset=3600)
         with mock.patch.object(mva, "_pid_alive", return_value=True), \
                 mock.patch.object(mva, "_process_age_seconds",
                                   return_value=10.0):
-            self.assertFalse(mva._entry_is_owned_by_live_run(name, path),
+            self.assertFalse(mva._entry_is_owned_by_live_run(name, st),
                              "a process 10s old cannot own a 1h entry")
 
     def test_a_live_owner_at_least_as_old_as_its_entry_still_owns_it(self):
@@ -1871,12 +2072,12 @@ class ScratchOwnershipTests(unittest.TestCase):
         # and the opposite direction is the bug the check exists to prevent;
         # seam=_entry_is_owned_by_live_run called directly; no_claim=that ps is
         # consulted correctly (the parse is tested separately)
-        name, path = self._entry(offset=10)
+        name, st = self._entry(offset=10)
         for age in (10.0, 3600.0, 86400.0):
             with mock.patch.object(mva, "_pid_alive", return_value=True), \
                     mock.patch.object(mva, "_process_age_seconds",
                                       return_value=age):
-                self.assertTrue(mva._entry_is_owned_by_live_run(name, path),
+                self.assertTrue(mva._entry_is_owned_by_live_run(name, st),
                                 f"owner age {age} must own the entry")
 
     def test_an_unanswerable_age_spares_the_entry(self):
@@ -1887,15 +2088,87 @@ class ScratchOwnershipTests(unittest.TestCase):
         # for reasons unrelated to whether the owner is real; seam=both ps
         # failure modes (OSError and a nonzero exit) plus an unparseable field;
         # no_claim=that ps is present on any particular system
-        name, path = self._entry(offset=3600)
+        name, st = self._entry(offset=3600)
         for age in (None,):
             with mock.patch.object(mva, "_pid_alive", return_value=True), \
                     mock.patch.object(mva, "_process_age_seconds",
                                       return_value=age):
-                self.assertTrue(mva._entry_is_owned_by_live_run(name, path))
+                self.assertTrue(mva._entry_is_owned_by_live_run(name, st))
         with mock.patch.object(mva.subprocess, "run",
                                side_effect=OSError(2, "no ps")):
             self.assertIsNone(mva._process_age_seconds(self.owner))
+
+    def test_a_pause_after_the_ps_sample_does_not_evict_a_live_owner(self):
+        # Value: protects a fresh entry owned by a just-started process from
+        # being called recycled when the sweeper pauses between sampling the
+        # process age and comparing it; fails_when=the entry's age is derived
+        # from a clock read after the pause rather than bracketing the ps
+        # sample, so the pause inflates the difference and a live owner's entry
+        # is deleted; why_new=the first version read time.time() once, after the
+        # ps call, so any delay between the sample and the comparison counted
+        # against the owner; seam=time.time patched to advance during the ps
+        # lookup, with a fresh entry and a young owner; no_claim=that real
+        # sweeps pause for five seconds
+        name, _ = self._entry(offset=0)
+        # The entry's creation time and the clock the code reads must be on the
+        # same scale, or the comparison is between unrelated epochs and the
+        # assertion holds for any implementation. Pin both to a fixed epoch.
+        now = 1_700_000_000.0
+        clock = [now]
+
+        class _St:
+            st_ctime = now          # created at the same instant as "now"
+            st_mtime = now
+            st_mode = 0o040700
+
+        def age_after_pause(pid):
+            # ps samples the age as of `now`, and the sweeper then stalls before
+            # comparing. The stall must exceed age + _PID_REUSE_SLACK_S so an
+            # implementation that reads the clock *after* the stall (rather than
+            # bracketing the sample) crosses the slack and is caught.
+            clock[0] += 10.0
+            return 3.0
+
+        with mock.patch.object(mva, "_pid_alive", return_value=True), \
+                mock.patch.object(mva, "_process_age_seconds",
+                                  side_effect=age_after_pause), \
+                mock.patch.object(mva.time, "time", lambda: clock[0]):
+            self.assertTrue(
+                mva._entry_is_owned_by_live_run(name, _St()),
+                "a five-second pause after the ps sample made a live owner "
+                "look recycled")
+
+    def test_a_stage_with_a_copied_mtime_is_judged_by_its_creation(self):
+        # Value: protects=a live install's staging directory from being deleted
+        # mid-run; install() stages with copytree, which copies the source
+        # bundle's mtime onto the stage, so a stage built from a day-old bundle
+        # carries a day-old mtime while its owner is seconds old;
+        # fails_when=the ownership decision reads st_mtime, so the sweep sees a
+        # day-old entry owned by a seconds-old pid, calls the pid recycled, and
+        # rmtree's the stage before it can be published; why_new=the age check
+        # was written against build_bundle's scratch (whose mtime is its own) and
+        # did not consider install()'s copytree stage; seam=_entry_is_owned_by_live_run
+        # with an st whose mtime is old and ctime is fresh; no_claim=that
+        # copytree is the only way an mtime can predate its owner
+        name, _ = self._entry(kind="old", offset=0)
+        path = os.path.join(self.tmp, name)
+        real = os.lstat(path)
+        old = time.time() - 86400
+
+        class _St:
+            # copytree copies the source's mtime onto the stage: old mtime,
+            # fresh ctime (ctime is when the entry appeared, which copytree
+            # cannot set).
+            st_mtime = old
+            st_ctime = time.time()
+            st_mode = real.st_mode
+        with mock.patch.object(mva, "_pid_alive", return_value=True), \
+                mock.patch.object(mva, "_process_age_seconds",
+                                  return_value=5.0):
+            self.assertTrue(
+                mva._entry_is_owned_by_live_run(name, _St()),
+                "a fresh stage whose mtime was copied from an old source must "
+                "not be judged by that mtime")
 
     def test_this_process_never_owns_a_scratch_entry(self):
         # Value: protects=a run's own in-flight scratch from being swept by
@@ -1906,7 +2179,7 @@ class ScratchOwnershipTests(unittest.TestCase):
         # separate from the liveness rule and only visible as a branch;
         # seam=_entry_is_owned_by_live_run with the owner forced to getpid();
         # no_claim=that a live foreign owner is spared (covered above)
-        name, path = self._entry(pid=os.getpid(), offset=3600)
+        name, st = self._entry(pid=os.getpid(), offset=3600)
         # The owner is this process and it is both alive and older than the
         # entry, so every liveness test says "live". Only the getpid
         # short-circuit makes the answer no, which is what a run must get for
@@ -1914,7 +2187,7 @@ class ScratchOwnershipTests(unittest.TestCase):
         with mock.patch.object(mva, "_pid_alive", return_value=True), \
                 mock.patch.object(mva, "_process_age_seconds",
                                   return_value=86400.0):
-            self.assertFalse(mva._entry_is_owned_by_live_run(name, path))
+            self.assertFalse(mva._entry_is_owned_by_live_run(name, st))
 
     def test_parse_etime_accepts_ps_shapes_and_rejects_others(self):
         # Value: protects=the age comparison from reading a malformed elapsed
