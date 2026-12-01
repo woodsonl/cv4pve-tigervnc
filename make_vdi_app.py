@@ -859,16 +859,15 @@ def _make_traversable(root):
     likewise left alone: its own link bits carry no mode, and chmodding through
     it would rewrite a file outside the bundle."""
     _set_mode(root, 0o755)
-    stack = [(root, "")]
+    stack = [root]
     while stack:
-        parent, rel_parent = stack.pop()
+        parent = stack.pop()
         try:
             names = os.listdir(parent)
         except OSError:
             continue
         for name in names:
             path = os.path.join(parent, name)
-            rel = name if not rel_parent else rel_parent + "/" + name
             try:
                 # lstat, not stat: it reports the link itself, so a symlink to a
                 # directory is neither chmodded nor descended into.
@@ -877,12 +876,12 @@ def _make_traversable(root):
                 continue
             if stat.S_ISDIR(st.st_mode):
                 _set_mode(path, 0o755)
-                stack.append((path, rel))
+                stack.append(path)
             elif stat.S_ISREG(st.st_mode):
                 mode = stat.S_IMODE(st.st_mode)
                 target = mode & ~(stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX
                                   | stat.S_IWGRP | stat.S_IWOTH)
-                if _must_be_readable(rel):
+                if _must_be_readable(os.path.relpath(path, root)):
                     target |= stat.S_IRGRP | stat.S_IROTH
                 if target != mode:
                     _set_mode(path, target)
@@ -1146,7 +1145,7 @@ def install(bundle, dest_root=None):
     # or the two guards disagree about which one applies.
     real_dest_root = os.path.realpath(dest_root)
     real_bundle = os.path.realpath(bundle)
-    if os.path.realpath(bundle) == os.path.realpath(dest):
+    if real_bundle == os.path.realpath(dest):
         raise BundleError(f"the bundle is already at the install target: {dest}")
     if real_dest_root == real_bundle \
             or real_dest_root.startswith(real_bundle + os.sep):

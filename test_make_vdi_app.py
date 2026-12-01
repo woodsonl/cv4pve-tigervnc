@@ -1840,6 +1840,34 @@ class InstallTests(unittest.TestCase):
             "_normalize_executable no longer escapes through a symlinked "
             "MacOS, so this ordering test is guarding nothing")
 
+    def test_installing_a_bundle_onto_itself_is_refused(self):
+        # Value: protects=the installed bundle from being staged inside its own
+        # parent and then renamed onto itself, which would rmtree the source
+        # through the backup path; the guard resolves both sides, so a dest_root
+        # that reaches the parent through a symlink is the same install as the
+        # literal one; fails_when=the self-install test compares unresolved
+        # paths, so the symlinked spelling falls through to the copy;
+        # why_new=only the CLI-level "--out is already the install root" path
+        # was covered, never install()'s own guard; seam=install() called
+        # directly with the bundle's own parent, and with a symlink to it;
+        # no_claim=that anyone hand-writes such a path
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        parent = os.path.dirname(bundle)
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(mva.BundleError) as ctx:
+            mva.install(bundle, dest_root=parent)
+        self.assertIn("already at the install target", str(ctx.exception))
+        self.assertTrue(os.path.isdir(bundle), "the refusal deleted the source")
+        link = os.path.join(self.tmp, "parent-link")
+        os.symlink(parent, link)
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(mva.BundleError) as ctx:
+            mva.install(bundle, dest_root=link)
+        self.assertIn("already at the install target", str(ctx.exception),
+                      "a symlinked install root bypassed the self-install "
+                      "guard")
+        self.assertTrue(os.path.isdir(bundle))
+
     def test_a_symlinked_dest_root_inside_the_bundle_is_refused(self):
         # Value: protects=the source bundle from copytree walking into its own
         # output when dest_root is reached through a symlink that resolves
