@@ -26,13 +26,19 @@ import contextlib
 import os
 import plistlib
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
+from xml.parsers.expat import ExpatError
 
 APP_NAME = "cv4pve-vdi"
 BUNDLE_ID = "se.corsinvest.cv4pve-vdi"
+# Where --install puts the bundle. Named so main() can tell that --out already
+# pointed here, rather than hardcoding the path in two places.
+INSTALL_ROOT = "/Applications"
 # The version the wrapped binary reports in its own window title; kept in
 # the plist only for Finder/Get Info display.
 DEFAULT_VERSION = "1.8.0"
@@ -82,19 +88,26 @@ class BundleError(Exception):
 
 
 def _check_version(version):
-    """Reject a version that cannot be written to the plist.
+    """Reject a version macOS will not read back as a version.
 
-    plistlib's XML writer raises ValueError on any character outside the
-    document's legal range, and main() only catches BundleError and OSError,
-    so such a --version would print a traceback instead of the tool's one
-    error: line. Checking inside plist_dict keeps the contract for library
-    callers as well as the CLI, and it runs before the bundle is signed or
-    published, so a bad version never leaves a half-built bundle in place.
+    Two separate reasons, both of which would otherwise reach the plist.
+    plistlib's XML writer raises ValueError on a character outside the
+    document's legal range, and main() catches only BundleError and OSError, so
+    such a --version would print a traceback instead of the tool's one error:
+    line. Separately, LaunchServices reads CFBundleVersion and
+    CFBundleShortVersionString as up to three period-separated integers, so a
+    value like "1.8.0-beta" or "v1.8.0" is written happily and then simply
+    misread in Get Info, with nothing to indicate the flag was wrong. Checking
+    inside plist_dict keeps the contract for library callers as well as the CLI,
+    and it runs before the bundle is signed or published, so a bad version never
+    leaves a half-built bundle in place.
     """
-    if not version or not all(0x20 <= ord(c) < 0x7F for c in version):
+    parts = version.split(".") if version else []
+    if not parts or not all(
+            p.isascii() and p.isdigit() for p in parts) or len(parts) > 3:
         raise BundleError(
-            "--version must be a non-empty printable ASCII string: "
-            f"{version!r}")
+            "--version must be one to three dot-separated integers, for "
+            f"example 1.8.0: {version!r}")
     return version
 
 
@@ -141,6 +154,12 @@ def _have(tool):
 # this tool can tag into a scratch name ever exceeds it.
 _MAX_PID = 99999
 
+# ps reports elapsed time in whole seconds, so a live owner that wrote its entry
+# in the same second it started could look marginally younger than the entry.
+# The slack absorbs that; it is far shorter than the interval over which a pid
+# is actually recycled.
+_PID_REUSE_SLACK_S = 2.0
+
 # The three kinds of scratch entry, each tagged with the pid of the run that
 # made it so a sweep can tell its own in-flight work from another's.
 _SCRATCH_KINDS = ("new", "old", "stage")
@@ -150,25 +169,33 @@ def _owner_pid(entry):
     """The pid tagged into one of this tool's scratch names, else None.
 
     The name must carry the mark, a known kind, and ASCII digits in the range a
-    macOS pid can take. Each part earns its place. The mark excludes a person's
-    own dated or numbered copies (cv4pve-vdi.app.old.20261130, or the very
-    plausible cv4pve-vdi.app.old.1 for "first backup"). The range check is what
-    keeps the CLI's error contract: str.isdigit() is True for non-ASCII digits
-    like a superscript two, so an unguarded int() raises ValueError, and a tag
-    above the pid ceiling makes os.kill raise OverflowError. Neither is a
-    BundleError or OSError, so either would escape main() as a traceback."""
+    macOS pid can take, and for `new` and `old` the pid must be the end of the
+    name. Each part earns its place. The mark excludes a person's own dated or
+    numbered copies (cv4pve-vdi.app.old.20261130, or the very plausible
+    cv4pve-vdi.app.old.1 for "first backup"). The range check is what keeps the
+    CLI's error contract: str.isdigit() is True for non-ASCII digits like a
+    superscript two, so an unguarded int() raises ValueError, and a tag above
+    the pid ceiling makes os.kill raise OverflowError. Neither is a BundleError
+    or OSError, so either would escape main() as a traceback. The no-suffix rule
+    is what keeps cv4pve-vdi.app.swap.old.4242.saved, a name this tool never
+    writes, from being claimed and deleted; only `stage` may carry a tail,
+    because tempfile.mkdtemp appends its own."""
     rest = entry[len(_SCRATCH_PREFIX):] if entry.startswith(
         _SCRATCH_PREFIX) else None
     if rest is None or not rest.startswith(_SCRATCH_MARK):
         return None
     rest = rest[len(_SCRATCH_MARK):]
     for kind in _SCRATCH_KINDS:
-        if rest.startswith(kind + "."):
-            tag = rest[len(kind) + 1:].split(".", 1)[0]
-            if tag.isascii() and tag.isdigit():
-                pid = int(tag)
-                if 1 <= pid <= _MAX_PID:
-                    return pid
+        if not rest.startswith(kind + "."):
+            continue
+        tail = rest[len(kind) + 1:]
+        tag = tail.split(".", 1)[0]
+        if kind != "stage" and tag != tail:
+            return None
+        if tag.isascii() and tag.isdigit():
+            pid = int(tag)
+            if 1 <= pid <= _MAX_PID:
+                return pid
     return None
 
 
@@ -207,14 +234,102 @@ def _scratch_name(kind, pid=None):
             + str(os.getpid() if pid is None else pid))
 
 
-def _owned_by_live_other_process(entry):
-    """Whether a scratch name belongs to a run other than this one that is
-    still alive. Both the restore branch and the delete branch of the sweep
-    must spare such an entry: consuming or removing a live run's staging copy
-    or backup would break that run mid-swap."""
+def _process_age_seconds(pid):
+    """How long a pid has been running, or None if it cannot be determined.
+
+    Used to tell a live owner from a recycled pid: the OS hands out a pid again
+    after its first user exits, so a live pid is not by itself proof that the
+    run which wrote a scratch name is still there."""
+    try:
+        proc = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)],
+                              check=False, capture_output=True, text=True)
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_etime(proc.stdout.strip())
+
+
+def _parse_etime(text):
+    """Parse ps's elapsed-time field ([[DD-]hh:]mm:ss) into seconds.
+
+    The day form is always DD-hh:mm:ss, so a day prefix requires three
+    remaining parts; accepting the two-part form would read a malformed field as
+    a plausible age, and this value decides whether a live run's backup is
+    deleted."""
+    if not text:
+        return None
+    days = 0
+    has_days = False
+    if "-" in text:
+        d, text = text.split("-", 1)
+        if not d.isdigit() or not 1 <= len(d) <= 3:
+            return None
+        days = int(d)
+        has_days = True
+    parts = text.split(":")
+    if not all(p.isdigit() for p in parts):
+        return None
+    if not (3 if has_days else 2) <= len(parts) <= 3:
+        return None
+    # ps zero-pads every field but the leading hours, so a short trailing field
+    # means the text is not an elapsed-time field at all.
+    if any(len(p) != 2 for p in parts[1:]) or not 1 <= len(parts[0]) <= 2:
+        return None
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + int(part)
+    return days * 86400 + seconds
+
+
+def _entry_is_owned_by_live_run(entry, path):
+    """Whether a scratch entry belongs to a run of this tool that is still
+    alive, i.e. the entry is in flight and must be left alone.
+
+    A live pid alone is not enough. If the process with that pid started after
+    the entry was written, the pid was recycled and the entry is an orphan, so
+    the sweep is free to reclaim or restore it. That distinction is what lets a
+    rewrap recover an executable sitting in an orphaned backup instead of
+    failing "binary not found" forever while some unrelated process happens to
+    hold the number.
+
+    Returns a bool. Callers evaluate it once per entry per sweep and reuse the
+    answer: asking twice lets the owner die in between, which would leave a
+    backup neither restored (the selection pass saw it as live) nor spared (the
+    delete pass saw it as dead)."""
     owner = _owner_pid(entry)
-    return (owner is not None and owner != os.getpid()
-            and _pid_alive(owner))
+    if owner is None or owner == os.getpid():
+        return False
+    if not _pid_alive(owner):
+        return False
+    try:
+        born = os.lstat(path).st_mtime
+    except OSError:
+        # The entry vanished; treat it as live so this sweep leaves it alone.
+        return True
+    age = _process_age_seconds(owner)
+    if age is None:
+        # Cannot tell; spare it. Leaving litter behind is the safe error.
+        return True
+    # A live owner started before it wrote this entry, so it is always at least
+    # as old as the entry. A process *younger* than the entry, by more than the
+    # slack that absorbs ps's one-second granularity, is a recycled pid and the
+    # entry is an orphan. Getting this direction wrong would delete a live run's
+    # backup, which is the failure the whole check exists to prevent.
+    return (time.time() - born) - age <= _PID_REUSE_SLACK_S
+
+
+def _remove_scratch(path):
+    """Delete a scratch entry whether it is a directory or a symlink.
+
+    shutil.rmtree refuses a symlink outright, and a symlink left at a backup
+    name poisons every later sweep: it can never be removed, and once its
+    target moves it becomes a dangling link that os.stat raises on. Unlinking
+    the link never touches whatever it pointed at."""
+    if os.path.islink(path):
+        os.unlink(path)
+    else:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def _is_backup_name(entry):
@@ -234,27 +349,31 @@ def _sweep_stale(parent, dest=None):
     bundle aside and renaming the new one into place would otherwise lose the
     app the user already had, because the next run would sweep it away.
 
-    Only names with a dead or absent owner are touched. A name tagged with a
-    live pid belongs to a run in flight, and both branches below must spare it:
-    the delete branch would remove its staging copy, and the restore branch
-    would consume its backup and then publish a bundle over its work.
+    Only names whose owner is gone are touched. Liveness is decided once per
+    entry and reused by both passes below: deciding it twice lets the owner die
+    in between, which would leave a backup neither restored (the selection pass
+    saw a live owner) nor spared (the delete pass saw a dead one).
     """
     try:
         entries = os.listdir(parent)
     except OSError:
         return
+    live = {}
     backups = []
     for entry in entries:
-        if not _is_backup_name(entry) or _owned_by_live_other_process(entry):
-            continue
-        # The stat is a second lookup after listdir, so the entry can vanish or
-        # be a dangling symlink by the time we look at it. Such a candidate is
-        # simply not a restore source; ordering the rest by mtime still works.
+        path = os.path.join(parent, entry)
         try:
-            mtime = os.stat(os.path.join(parent, entry)).st_mtime
+            st = os.lstat(path)
         except OSError:
             continue
-        backups.append((mtime, entry))
+        owned = _entry_is_owned_by_live_run(entry, path)
+        live[entry] = owned
+        if owned or not _is_backup_name(entry):
+            continue
+        # The lstat is a second lookup after listdir, so the entry can vanish or
+        # be a dangling symlink by the time it is used. Such a candidate is
+        # simply not a restore source; ordering the rest by mtime still works.
+        backups.append((st.st_mtime, entry))
     backups.sort(reverse=True)
     keep = set()
     if dest is not None and backups and not os.path.exists(dest):
@@ -279,9 +398,9 @@ def _sweep_stale(parent, dest=None):
     for entry in entries:
         if entry in keep or not _is_scratch_name(entry):
             continue
-        if _owned_by_live_other_process(entry):
+        if live.get(entry, False):
             continue
-        shutil.rmtree(os.path.join(parent, entry), ignore_errors=True)
+        _remove_scratch(os.path.join(parent, entry))
 
 
 def _swap_in(staged, dest):
@@ -310,8 +429,17 @@ def _swap_in(staged, dest):
         # did not, so the backup is the bundle to put back.
         if backup is not None and os.path.exists(backup) \
                 and not os.path.exists(dest):
-            with contextlib.suppress(OSError):
+            try:
                 os.rename(backup, dest)
+            except OSError as rollback_exc:
+                # The original failure propagates and main() prints the one
+                # error: line, so this goes out as a warning: without it the
+                # operator sees only the commit error and never learns that the
+                # previous app is still on disk, nor under which name to find it.
+                sys.stderr.write(
+                    "warning: could not put the previous bundle back; it is "
+                    "still at " + backup + " ("
+                    + " ".join(str(rollback_exc).split()) + ")\n")
         raise
     if backup is not None:
         shutil.rmtree(backup, ignore_errors=True)
@@ -343,18 +471,22 @@ def _stage_icon(icon_src, workdir):
     return staged
 
 
-def _icns_entries(path):
-    """Count the entries in an ICNS container, excluding the 'info' metadata
-    entry.
+def _icns_table(path):
+    """Return (image entry count, whether the table tiles the file exactly).
 
     Walks the table the way iconutil writes it: an 8-byte container header
-    followed by 8-byte (fourcc, length) entries, stopping at the first entry
-    whose length does not fit the file. This deliberately does not validate the
-    fourccs. The realistic bad inputs are a wrong format (caught by the magic),
-    a truncated file (caught by the header length), and a container with no
-    entries at all (caught here); a file with sound framing and invented
-    fourccs is not something this tool's inputs produce, since an .icns here is
-    either the user's own or iconutil's output."""
+    followed by 8-byte (fourcc, length) entries. The 'info' entry is metadata
+    rather than an image and is not counted. This deliberately does not validate
+    the fourccs; the realistic bad inputs are a wrong format, a truncated file,
+    and a container with no entries, and all three are caught by the count and
+    the tiling result. A file with sound framing and invented fourccs is not
+    something this tool's inputs produce, since an .icns here is either the
+    user's own or iconutil's output.
+
+    The tiling result matters on its own. A container can declare a correct
+    total length in its header and then carry an entry whose own length runs
+    past the end of the file; stopping at that entry would report the images
+    seen so far and let a half-written icon into the bundle."""
     with open(path, "rb") as fh:
         data = fh.read()
     count = 0
@@ -363,11 +495,11 @@ def _icns_entries(path):
         fourcc = data[offset:offset + 4].decode("latin1")
         length = struct.unpack(">I", data[offset + 4:offset + 8])[0]
         if length < 8 or offset + length > len(data):
-            break
+            return count, False
         if fourcc != "info":
             count += 1
         offset += length
-    return count
+    return count, offset == len(data)
 
 
 def _require_icns_magic(path):
@@ -388,7 +520,11 @@ def _require_icns_magic(path):
         raise BundleError(
             f"ICNS is truncated or corrupt ({path}: header declares "
             f"{declared} bytes, file is {actual})")
-    if not _icns_entries(path):
+    count, tiles = _icns_table(path)
+    if not tiles:
+        raise BundleError(
+            f"ICNS entry table does not match the file size: {path}")
+    if not count:
         raise BundleError(
             f"ICNS contains no image representation: {path}")
 
@@ -512,7 +648,7 @@ def build_bundle(binary, out_dir, icon_src=None, version=DEFAULT_VERSION):
 
 
 def _make_traversable(root):
-    """Give every directory under root the 0755 a published bundle needs.
+    """Give every real directory under root the 0755 a published bundle needs.
 
     A single chmod on the bundle root is not enough: the inner directories come
     from os.makedirs under the caller's umask (0077 in a root shell, so 0700),
@@ -521,11 +657,32 @@ def _make_traversable(root):
     executable, so an owner-only inner directory makes an app that reports
     success and then will not open. Files keep their own modes; only the
     directory bits are normalised here, and the executable is set explicitly
-    where it is copied."""
+    where it is copied.
+
+    Symlinks are never followed. install() copies them with symlinks=True, so a
+    bundle can carry a link to a directory outside itself, and chmod follows
+    links: a root-run install would otherwise widen the permissions on someone's
+    private directory somewhere else on the disk, and it would do so even when
+    the install later fails and the bundle is rolled back."""
     os.chmod(root, 0o755)
-    for parent, dirnames, _ in os.walk(root):
-        for name in dirnames:
-            os.chmod(os.path.join(parent, name), 0o755)
+    stack = [root]
+    while stack:
+        parent = stack.pop()
+        try:
+            names = os.listdir(parent)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(parent, name)
+            try:
+                # lstat, not stat: it reports the link itself, so a symlink to a
+                # directory is neither chmodded nor descended into.
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                os.chmod(path, 0o755)
+                stack.append(path)
 
 
 def _warn_quarantine(bundle):
@@ -535,10 +692,19 @@ def _warn_quarantine(bundle):
     # exactly the binaries that should be checked, so report it instead.
     if not _have("xattr"):
         return
-    proc = subprocess.run(
-        ["xattr", "-p", "com.apple.quarantine",
-         os.path.join(bundle, "Contents", "MacOS", APP_NAME)],
-        check=False, capture_output=True, text=True)
+    # This runs after the bundle has already replaced the previous one, so a
+    # failure here must not reach main() as an error: an unreadable quarantine
+    # attribute is a lost warning, not a lost build. check=False only covers a
+    # process that starts and exits nonzero; a failure to start raises OSError.
+    try:
+        proc = subprocess.run(
+            ["xattr", "-p", "com.apple.quarantine",
+             os.path.join(bundle, "Contents", "MacOS", APP_NAME)],
+            check=False, capture_output=True, text=True)
+    except OSError as exc:
+        sys.stderr.write("warning: could not check for quarantine: "
+                         + " ".join(str(exc).split()) + "\n")
+        return
     if proc.returncode == 0:
         sys.stderr.write(
             f"warning: the wrapped binary carries com.apple.quarantine, so "
@@ -546,10 +712,87 @@ def _warn_quarantine(bundle):
             f"yourself: xattr -dr com.apple.quarantine {bundle}\n")
 
 
-def install(bundle, dest_root="/Applications"):
-    """Copy the bundle into dest_root (default /Applications), replacing
+def _require_bundle_layout(bundle):
+    """Refuse a directory that is not a usable .app bundle.
+
+    install() replaces the working app with whatever it is given, so an empty
+    directory or a half-copied bundle would be published and reported as
+    success, leaving the user with an app that has no Info.plist and nothing to
+    execute. The check is the minimum that makes the thing launchable: a plist
+    that parses, and the executable it names present and runnable. It is
+    deliberately not a check that this tool built the bundle, so an older build
+    or a hand-assembled one still installs."""
+    plist = os.path.join(bundle, "Contents", "Info.plist")
+    # plistlib raises InvalidFileException (a ValueError) for bytes that are not
+    # a plist at all and ExpatError (not a ValueError) for truncated XML, so both
+    # names are needed; neither is caught by main()'s OSError clause.
+    try:
+        with open(plist, "rb") as fh:
+            info = plistlib.load(fh)
+    except OSError as exc:
+        raise BundleError(f"source bundle has no readable Info.plist "
+                          f"({exc}): {bundle}")
+    except (ValueError, ExpatError) as exc:
+        raise BundleError(f"source bundle has an unreadable Info.plist "
+                          f"({exc}): {bundle}")
+    exe_name = info.get("CFBundleExecutable")
+    if not isinstance(exe_name, str) or not exe_name:
+        raise BundleError(
+            f"source bundle's Info.plist names no CFBundleExecutable: {plist}")
+    exe = os.path.join(bundle, "Contents", "MacOS", exe_name)
+    if not os.path.isfile(exe):
+        raise BundleError(f"source bundle is missing its executable: {exe}")
+    if not os.access(exe, os.X_OK):
+        raise BundleError(f"source bundle's executable is not runnable: {exe}")
+
+
+def _source_fingerprint(root):
+    """What the source bundle contained, enough to notice it changed underneath
+    a copy in progress.
+
+    install() lists the tree and then copies file by file, so a rebuild that
+    publishes into the same path mid-copy leaves the staged bundle mixed: the
+    executable from one build and the plist from another, with version keys that
+    no longer describe the binary. build_bundle always publishes by rename, so a
+    replacement changes the directory's own inode, and any edit changes a file's
+    size or mtime. Neither is visible to a check that runs only before the copy,
+    which is why install() takes this twice and compares.
+
+    Returns None if anything vanished mid-walk, which is itself a change.
+    Symlinked directories are not descended into, matching copytree's
+    symlinks=True and _make_traversable."""
+    seen = []
+    try:
+        root_st = os.lstat(root)
+    except OSError:
+        return None
+    seen.append((".", stat.S_IFMT(root_st.st_mode), root_st.st_dev,
+                 root_st.st_ino, root_st.st_size, root_st.st_mtime_ns))
+    for parent, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(dirnames) + sorted(filenames):
+            path = os.path.join(parent, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                return None
+            seen.append((os.path.relpath(path, root), stat.S_IFMT(st.st_mode),
+                         st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+    return tuple(sorted(seen))
+
+
+def install(bundle, dest_root=None):
+    """Copy the bundle into dest_root (default INSTALL_ROOT), replacing
     any older copy. dest_root is a parameter so tests can target a temp
-    dir instead of the real /Applications."""
+    dir instead of the real /Applications.
+
+    The default is resolved inside the body rather than in the signature: a
+    default expression is evaluated once at def time, so a caller that rebinds
+    INSTALL_ROOT would still get the path baked in when the module was
+    imported, and a test that patched the constant would silently write to the
+    real /Applications while believing it was sandboxed."""
+    if dest_root is None:
+        dest_root = INSTALL_ROOT
     if not os.path.isabs(dest_root):
         # A relative dest_root resolves against the cwd, so the rmtree and the
         # install would land wherever the tool happened to be run from.
@@ -564,6 +807,14 @@ def install(bundle, dest_root="/Applications"):
     dest = os.path.join(dest_root, APP_NAME + ".app")
     if os.path.realpath(bundle) == os.path.realpath(dest):
         raise BundleError(f"the bundle is already at the install target: {dest}")
+    common = os.path.commonpath([bundle, dest_root])
+    if common == bundle:
+        # Staging inside the source makes copytree walk into its own output and
+        # copy the copy until the disk fills. The check above only covers the
+        # exact self-install; this covers any destination inside the bundle.
+        raise BundleError(
+            f"install destination is inside the source bundle: {dest_root}")
+    _require_bundle_layout(bundle)
     _sweep_stale(dest_root, dest)
     # Copy the whole bundle out first: only once the new one is complete on
     # disk does anything touch the copy that is currently working.
@@ -582,7 +833,18 @@ def install(bundle, dest_root="/Applications"):
     elif os.path.lexists(staged):
         shutil.rmtree(staged)
     try:
+        before = _source_fingerprint(bundle)
         shutil.copytree(bundle, staged, symlinks=True)
+        after = _source_fingerprint(bundle)
+        if before != after:
+            # The staged copy is a mix of two source generations, so the plist
+            # may not describe the executable beside it. Refusing is the only
+            # honest option: the mixed bytes are already copied and there is no
+            # way to tell which file came from which build.
+            raise BundleError(
+                "the source bundle changed while it was being copied; "
+                "re-run the install once the build has finished: "
+                + bundle)
         # copytree preserves the source's modes, so a bundle that was never
         # published through build_bundle (an older copy, or one unpacked from
         # an archive with a restrictive umask) would install owner-only.
@@ -591,14 +853,29 @@ def install(bundle, dest_root="/Applications"):
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)
         raise
-    # Register so LaunchServices/Launchpad see the icon without a reboot.
+    _register(dest)
+    return dest
+
+
+def _register(bundle):
+    """Tell LaunchServices about a freshly placed bundle so Launchpad and
+    Finder pick up its icon without waiting for the daily scan.
+
+    Best-effort in every way. It runs after the swap has committed, so nothing
+    here may raise: check=False covers a process that starts and exits nonzero,
+    and a failure to start raises OSError, which would otherwise report exit 2
+    for an install that already succeeded."""
     lsreg = ("/System/Library/Frameworks/CoreServices.framework/Versions/A/"
              "Frameworks/LaunchServices.framework/Versions/A/Support/"
              "lsregister")
-    if os.path.isfile(lsreg):
-        # Best-effort: registration only refreshes the icon cache sooner.
-        subprocess.run([lsreg, "-f", dest], check=False, capture_output=True)
-    return dest
+    if not os.path.isfile(lsreg):
+        return
+    try:
+        subprocess.run([lsreg, "-f", bundle], check=False,
+                       capture_output=True)
+    except OSError as exc:
+        sys.stderr.write("warning: could not register the app: "
+                         + " ".join(str(exc).split()) + "\n")
 
 
 def main(argv=None):
@@ -618,7 +895,19 @@ def main(argv=None):
     out = args.out or os.path.dirname(os.path.abspath(args.binary))
     try:
         bundle = build_bundle(args.binary, out, args.icon, args.version)
-        dest = install(bundle) if args.install else bundle
+        if not args.install:
+            dest = bundle
+        elif os.path.realpath(bundle) == os.path.realpath(
+                os.path.join(INSTALL_ROOT, APP_NAME + ".app")):
+            # --out was already the install root, so the build published the app
+            # where it belongs. install() refuses to copy a bundle onto itself,
+            # and it should: as a library call that is a caller error. Here the
+            # work is genuinely done, and reporting exit 2 would contradict the
+            # app that is now in place, so just register it.
+            dest = bundle
+            _register(dest)
+        else:
+            dest = install(bundle)
     except (BundleError, OSError) as exc:
         # A read-only /Applications or a bad icon is a one-line diagnostic,
         # not a traceback. OSError covers the filesystem and subprocess
