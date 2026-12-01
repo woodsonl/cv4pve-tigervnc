@@ -1098,6 +1098,106 @@ class PumpDiscriminationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(ended, "a server hangup must be flagged for reconnect")
 
+    def test_a_failed_pong_write_is_reported_as_a_drop(self):
+        # Value: protects=a console from sitting dead on screen when PVE's end
+        # disappears while the server-side pump is answering a ping;
+        # fails_when=the ping reply's write is unguarded, so its OSError lands
+        # in the pump's blanket OSError handler, which records nothing, and the
+        # launcher reads the absence of a flag as "the user closed the window";
+        # why_new=the write-side failure was classified in tcp_to_ws only, and
+        # this pump also writes when it replies to a ping; seam=reader yields a
+        # PING frame then blocks, ws_send_frame raises OSError for the PONG,
+        # and the pump's teardown shutdown is what releases recv;
+        # no_claim=that PVE pings on any particular schedule
+        tcp = mock.Mock()
+        tcp.shutdown.side_effect = lambda *a: None
+        released = threading.Event()
+
+        def recv(n):
+            # Park until the server-side pump has run its finally, so the
+            # viewer-side pump cannot record its own flag first.
+            for _ in range(400):
+                if tcp.shutdown.call_count:
+                    raise OSError("socket torn down by the pump")
+                time.sleep(0.005)
+            raise OSError("gave up waiting")
+
+        tcp.recv.side_effect = recv
+        reader = mock.Mock()
+
+        def frame():
+            if not pong_sent.is_set():
+                pong_sent.set()
+                return (True, pc._WS_OP_PING, b"")
+            # Stay parked so this pump's only exit is the failed PONG write.
+            released.wait(5)
+            raise EOFError
+
+        pong_sent = threading.Event()
+        reader.frame.side_effect = frame
+
+        def sent(sock, payload, opcode=pc._WS_OP_BINARY):
+            if opcode == pc._WS_OP_PONG:
+                raise OSError(32, "Broken pipe")
+
+        def wait():
+            for _ in range(400):
+                if tcp.shutdown.call_count:
+                    return 0
+                time.sleep(0.005)
+            return 0
+
+        try:
+            code, ended = self._run_with_wait(reader, tcp, sent, wait)
+        finally:
+            released.set()
+        self.assertEqual(code, 0)
+        self.assertTrue(ended, "a websocket write failure is PVE going away, "
+                               "not the user closing the window")
+
+    def test_a_protocol_violation_is_reported_as_a_drop(self):
+        # Value: protects=a session that the server desynchronized from being
+        # mistaken for one the user dismissed; fails_when=the ValueError handler
+        # prints and returns without recording a reason, so the caller sees no
+        # flag and leaves a dead console with no reconnect; why_new=the
+        # discrimination was built around EOF and CLOSE shapes, and a framing
+        # violation is a third exit that also was not the user's doing;
+        # seam=reader raises ValueError, recv parked until the pump's teardown
+        # shutdown; no_claim=that the bridge could have kept carrying frames
+        # after the violation
+        tcp = mock.Mock()
+        tcp.shutdown.side_effect = lambda *a: None
+
+        def recv(n):
+            for _ in range(400):
+                if tcp.shutdown.call_count:
+                    raise OSError("socket torn down by the pump")
+                time.sleep(0.005)
+            raise OSError("gave up waiting")
+
+        tcp.recv.side_effect = recv
+        reader = mock.Mock()
+        reader.frame.side_effect = ValueError(
+            "data frame during message reassembly")
+
+        def sent(sock, payload, opcode=pc._WS_OP_BINARY):
+            return None
+
+        def wait():
+            for _ in range(400):
+                if tcp.shutdown.call_count:
+                    return 0
+                time.sleep(0.005)
+            return 0
+
+        captured = io.StringIO()
+        with contextlib.redirect_stderr(captured):
+            code, ended = self._run_with_wait(reader, tcp, sent, wait)
+        self.assertEqual(code, 0)
+        self.assertTrue(ended, "a protocol violation was not the user closing "
+                               "the window")
+        self.assertIn("protocol error", captured.getvalue())
+
     def test_viewer_close_is_not_reported_as_a_server_drop(self):
         # Value: protects=a console the user closed from being reopened, even
         # though the launcher's own CLOSE frame makes PVE say goodbye right
@@ -1451,6 +1551,50 @@ class SessionLoopTests(unittest.TestCase):
                 self.assertRaises(RuntimeError):
             pc.session_loop(self._args())
         self.assertEqual(len(calls), pc._RECONNECT_MAX + 1)
+
+    def test_slow_reconnect_failures_do_not_refill_the_budget(self):
+        # Value: protects=the retry budget from refilling itself when the
+        # reconnect attempts are themselves slow, which is the common shape of
+        # a host that is up but wedged: each ssh round trip times out after
+        # tens of seconds; fails_when=the reset measures the elapsed time of
+        # whatever iteration just ended, so a failed attempt that took longer
+        # than the reset floor zeroes the counter and the loop mints forever;
+        # why_new=the reset was written against a session's duration and the
+        # reconnect-failure path was added later, sharing the same measurement;
+        # seam=time.monotonic advanced inside mint so only the failing attempts
+        # are slow, and a hard cap on mints turns a runaway loop into a failure
+        # rather than a hang; no_claim=the ssh timeout PVE-side latency actually
+        # produces
+        clock = [1_000.0]
+        mints = []
+
+        def mint(*a):
+            mints.append(1)
+            if len(mints) > 40:
+                raise AssertionError(
+                    f"session_loop minted {len(mints)} times: a slow failing "
+                    f"attempt refilled the retry budget")
+            # The attempt is slow, and it never established a console.
+            clock[0] += pc._RECONNECT_RESET_S + 1
+            if len(mints) == 1:
+                return {"port": "5900", "ticket": "T"}, "c"
+            raise RuntimeError("ssh timed out")
+
+        captured = io.StringIO()
+        with mock.patch.object(pc, "mint", side_effect=mint), \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  return_value=(0, True)), \
+                mock.patch.object(pc.time, "sleep"), \
+                mock.patch.object(pc.time, "monotonic",
+                                  side_effect=lambda: clock[0]), \
+                contextlib.redirect_stderr(captured), \
+                self.assertRaises(RuntimeError):
+            pc.session_loop(self._args())
+        self.assertEqual(len(mints), pc._RECONNECT_MAX + 1)
+        self.assertIn("retrying", captured.getvalue())
+        # The run ends by re-raising the last failure, so the caller still gets
+        # the one error: line rather than a silent give-up after a drop.
+        self.assertNotIn("giving up", captured.getvalue())
 
     def test_first_attempt_failure_is_not_retried(self):
         # Value: protects=a switched-off VM or a bad --vmid answering the plain

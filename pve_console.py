@@ -389,7 +389,18 @@ def bridge_and_launch(vnc, api_ticket, args):
                             server_closed.set()
                         break
                     if opcode == _WS_OP_PING:
-                        ws_send(payload, _WS_OP_PONG)
+                        try:
+                            ws_send(payload, _WS_OP_PONG)
+                        except (EOFError, OSError):
+                            # The write side of this pump is the socket to PVE,
+                            # so a failed PONG is PVE's end going away while the
+                            # viewer was still there. Left unrecorded it falls
+                            # into the handler below, which sets no flag, and the
+                            # launcher reads that as "the user closed the window"
+                            # and leaves a dead console on screen.
+                            if not viewer_gone.is_set():
+                                server_closed.set()
+                            raise
                         continue
                     if opcode == _WS_OP_PONG:
                         continue
@@ -423,6 +434,15 @@ def bridge_and_launch(vnc, api_ticket, args):
                 # viewer just sees a dead socket otherwise.
                 print(f"console: protocol error, ending session: {exc}",
                       file=sys.stderr)
+                # Recorded as a drop rather than left to look like a closed
+                # window. Whatever the server sent put our view of the frame
+                # stream out of step, so this bridge cannot carry the console
+                # any further, and the user certainly did not ask for it to
+                # stop. Reporting no reason at all would leave a dead window on
+                # screen with no reconnect, which is the outcome the whole
+                # discrimination exists to avoid.
+                if not viewer_gone.is_set():
+                    server_closed.set()
             except (EOFError, OSError):
                 pass
             finally:
@@ -592,7 +612,13 @@ def session_loop(args):
         # spent on ordinary idle timeouts and then refuse to reconnect the
         # first time the session really needed it. Only a run of quick
         # failures is a loop worth stopping.
-        if time.monotonic() - started >= _RECONNECT_RESET_S:
+        #
+        # Only a session that actually got established can prove the loop is
+        # healthy. A failed reconnect's own duration says nothing about the
+        # console: an ssh timeout or a slow mint burns the reset window without
+        # ever putting a window on screen, so measuring it would let the budget
+        # refill itself on every attempt and the loop would never stop.
+        if failure is None and time.monotonic() - started >= _RECONNECT_RESET_S:
             attempts = 0
         attempts += 1
         why = ("dropped the session, reconnecting" if failure is None
