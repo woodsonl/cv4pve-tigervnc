@@ -374,20 +374,78 @@ def _is_backup_name(entry):
             .startswith("old."))
 
 
+def _clear_dangling_dest(dest):
+    """Remove a symlink at the install target that points at nothing.
+
+    Such an entry is the one shape that exists() calls "absent" and os.rename()
+    refuses to replace (ENOTDIR). Left in place it is a permanent dead end: the
+    swap skips its move-aside because nothing seems to be there, the commit
+    rename fails, and the sweep never touches the target because it is not a
+    scratch name, so every later build and install fails the same way. The link
+    resolves to nothing, so removing it destroys nothing."""
+    if os.path.islink(dest) and not os.path.exists(dest):
+        os.unlink(dest)
+
+
+def _is_restorable_bundle(path):
+    """Whether a scratch entry is a bundle this run may put back at dest.
+
+    The restore renames the newest accepted candidate onto the install target
+    and deletes every other one, so whatever is accepted becomes what every
+    user of this machine launches, and the genuine last-known-good bundle is
+    gone. That is a promotion, and it needs the checks a promotion needs.
+
+    A name-only test is not enough. The scratch names are predictable and the
+    destination is normally /Applications, which on macOS is group-writable
+    without a sticky bit: any member of the admin group may create an entry
+    there, including one at a backup name, and may choose the pid tag so that
+    no live process owns it. Without these checks such an entry would be
+    renamed onto the launch path while the real bundle was deleted beside it.
+
+    So: the entry and each component the check reads must be real, not links
+    (os.path.isdir and isfile both follow them, so a single planted link makes
+    any directory pass as a bundle); and the entry must be owned by root or by
+    this process, because a bundle this tool staged cannot be owned by anyone
+    else. Ownership is the check that cannot be talked around by picking a
+    cleverer path shape.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if st.st_uid not in (0, os.geteuid()):
+        return False
+    contents = os.path.join(path, "Contents")
+    try:
+        cst = os.lstat(contents)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(cst.st_mode):
+        return False
+    try:
+        pst = os.lstat(os.path.join(contents, "Info.plist"))
+    except OSError:
+        return False
+    return stat.S_ISREG(pst.st_mode)
+
+
 def _sweep_stale(parent, dest=None):
     """Clear swap-scratch left by a run that died mid-swap.
 
     A leftover backup is only garbage once something is installed at dest. With
-    nothing at dest, the newest backup is the last working copy of the app, so
-    it is renamed back rather than deleted: a run killed by a signal that
-    Python cannot intercept (SIGKILL, a power loss) between moving the old
-    bundle aside and renaming the new one into place would otherwise lose the
-    app the user already had, because the next run would sweep it away.
+    nothing at dest, the newest backup that is actually a bundle is the last
+    working copy of the app, so it is renamed back rather than deleted: a run
+    killed by a signal that Python cannot intercept (SIGKILL, a power loss)
+    between moving the old bundle aside and renaming the new one into place
+    would otherwise lose the app the user already had, because the next run
+    would sweep it away.
 
-    Only names whose owner is gone are touched. Liveness is decided once per
-    entry and reused by both passes below: deciding it twice lets the owner die
-    in between, which would leave a backup neither restored (the selection pass
-    saw a live owner) nor spared (the delete pass saw a dead one).
+    Only names whose owner is gone are touched, and only names this pass
+    assessed are eligible for deletion at all: an entry whose lstat failed is
+    left alone, because the alternative is deleting a live run's entry on the
+    strength of a lookup that never answered.
     """
     try:
         entries = os.listdir(parent)
@@ -400,6 +458,10 @@ def _sweep_stale(parent, dest=None):
         try:
             st = os.lstat(path)
         except OSError:
+            # Not assessed: neither its kind nor its owner is known, so neither
+            # pass below may act on it. Recording it as "not live" would delete
+            # a live run's entry on the strength of a failed lookup.
+            live[entry] = True
             continue
         owned = _entry_is_owned_by_live_run(entry, st)
         live[entry] = owned
@@ -413,29 +475,55 @@ def _sweep_stale(parent, dest=None):
         backups.append((st.st_ctime, entry))
     backups.sort(reverse=True)
     keep = set()
+    if dest is not None:
+        # A dangling link at dest is not a bundle, but os.rename cannot replace
+        # it, so leaving it would strand every backup behind a rename that can
+        # never succeed on every future run. Clearing it first is what makes the
+        # exists() test below safe: after a successful clear, exists() and
+        # lexists() agree.
+        with contextlib.suppress(OSError):
+            _clear_dangling_dest(dest)
+    # exists(), not lexists(), deliberately. The only entry where they differ is
+    # a dangling link, and the pass above just tried to remove it. If that removal
+    # failed (an immutable link, a directory this run cannot write), routing into
+    # the restore branch is the better outcome: the rename fails, the sweep warns
+    # and returns with every candidate intact. Skipping straight past it would
+    # fall through to the delete pass and destroy the backups behind a link that
+    # blocks the target anyway.
     if dest is not None and backups and not os.path.exists(dest):
-        newest = backups[0][1]
-        try:
-            os.rename(os.path.join(parent, newest), dest)
-        except OSError as exc:
-            # The restore is the whole point of this branch. Saying it worked
-            # and then deleting the remaining backups would leave the user
-            # with nothing at all, so report the failure and leave every
-            # candidate intact for the next run or a manual rename.
+        # Newest first, but only a candidate that is a bundle may become dest.
+        # Renaming a plain file there would report a restored app, delete the
+        # real backup beside it, and leave the user with a file where their app
+        # was.
+        for _, newest in backups:
+            if not _is_restorable_bundle(os.path.join(parent, newest)):
+                continue
+            try:
+                os.rename(os.path.join(parent, newest), dest)
+            except OSError as exc:
+                # The restore is the whole point of this branch. Saying it
+                # worked and then deleting the remaining backups would leave the
+                # user with nothing at all, so report the failure and leave every
+                # candidate intact for the next run or a manual rename.
+                sys.stderr.write(
+                    "warning: a previous build or install was interrupted "
+                    f"mid-swap and the last bundle could not be restored "
+                    f"({exc}); {len(backups)} candidate(s) left under scratch "
+                    f"names in {parent}\n")
+                return
             sys.stderr.write(
                 "warning: a previous build or install was interrupted "
-                f"mid-swap and the last bundle could not be restored ({exc}); "
-                f"{len(backups)} candidate(s) left under scratch names in "
-                f"{parent}\n")
-            return
-        sys.stderr.write(
-            "warning: a previous build or install was interrupted mid-swap; "
-            "the last complete bundle was restored before continuing\n")
-        keep.add(newest)
+                "mid-swap; the last complete bundle was restored before "
+                "continuing\n")
+            keep.add(newest)
+            break
     for entry in entries:
         if entry in keep or not _is_scratch_name(entry):
             continue
-        if live.get(entry, False):
+        # Every entry in the listing is in `live` by now: the pass above records
+        # one either way, and an entry whose lstat failed is recorded as live
+        # precisely so this line cannot mistake "unknown" for "owner is gone".
+        if live[entry]:
             continue
         _remove_scratch(os.path.join(parent, entry))
 
@@ -449,15 +537,19 @@ def _swap_in(staged, dest):
     """
     backup = None
     try:
-        if os.path.islink(dest) and not os.path.exists(dest):
-            # A dangling link at the target is not a bundle, but it is also an
-            # entry os.rename cannot replace (ENOTDIR) while exists() answers
-            # "absent", so the move-aside is skipped and the commit rename then
-            # fails the same way on every future run: the target is blocked
-            # forever and nothing in the tool ever clears it, because the sweep
-            # only touches scratch names. The link points at nothing, so
-            # removing it destroys nothing.
-            os.unlink(dest)
+        _clear_dangling_dest(dest)
+        if os.path.islink(dest):
+            # A link that resolves to something is a decision someone made:
+            # pointing the installed name at a build directory is how people
+            # develop against an app. Moving it aside and deleting it on success
+            # destroys that artifact, and the sweep will not give it back because
+            # it was renamed to a scratch name and then removed as garbage.
+            # Following the link instead would write outside the destination
+            # this run was asked to touch. Both are worse than stopping.
+            raise BundleError(
+                f"the install target is a symlink to "
+                f"{os.path.realpath(dest)!r}; remove it if you want this tool "
+                f"to manage the bundle at {dest}")
         if os.path.exists(dest):
             backup = os.path.join(os.path.dirname(dest),
                                   _scratch_name("old"))
@@ -640,6 +732,26 @@ def build_bundle(binary, out_dir, icon_src=None, version=DEFAULT_VERSION):
     # recovery that would have put it back.
     os.makedirs(out_dir, exist_ok=True)
     bundle = os.path.join(out_dir, APP_NAME + ".app")
+    # Refuse to publish a bundle inside another bundle. --out defaults to the
+    # binary's directory, and the documented rewrap points --binary at the
+    # executable inside the installed app, so the default lands a second
+    # cv4pve-vdi.app in Contents/MacOS. While the run is in flight that nested
+    # bundle is inside the sealed resources of the app the user is running; if
+    # the run then fails and rolls back, the leftover directory is still there
+    # and the user's working app no longer passes codesign --verify. Nothing
+    # about this tool's job needs a bundle nested in a bundle, so the shape is
+    # refused rather than cleaned up afterwards.
+    resolved_out = os.path.realpath(out_dir)
+    candidate = resolved_out
+    while True:
+        if candidate.endswith(".app") and os.path.isdir(candidate):
+            raise BundleError(
+                "--out must not be inside an existing bundle; the finished "
+                f"app would be nested inside {candidate}: {out_dir}")
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            break
+        candidate = parent
     _sweep_stale(out_dir, bundle)
     if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
         raise BundleError(f"binary not found or not executable: {binary}")
@@ -675,13 +787,6 @@ def build_bundle(binary, out_dir, icon_src=None, version=DEFAULT_VERSION):
         with open(os.path.join(contents, "Info.plist"), "wb") as fh:
             plistlib.dump(plist_dict(version, has_icon), fh)
 
-        # TemporaryDirectory creates the stage 0700, and _swap_in renames that
-        # directory into place, so without this the published bundle is
-        # owner-only: Finder and the desktop user cannot traverse into
-        # Contents/MacOS. A root-run --install would otherwise "succeed" while
-        # leaving an app the logged-in user cannot open.
-        _make_traversable(stage)
-
         # Ad-hoc signature: Gatekeeper accepts locally built bundles for the
         # building user; a hardened-runtime Developer ID is not available here.
         # --force is required because the copied binary already carries the
@@ -690,6 +795,21 @@ def build_bundle(binary, out_dir, icon_src=None, version=DEFAULT_VERSION):
         # imported by the suite on Linux).
         if _have("codesign"):
             _run(["codesign", "--force", "--sign", "-", stage])
+
+        # TemporaryDirectory creates the stage 0700, and _swap_in renames that
+        # directory into place, so without this the published bundle is
+        # owner-only: Finder and the desktop user cannot traverse into
+        # Contents/MacOS. A root-run --install would otherwise "succeed" while
+        # leaving an app the logged-in user cannot open.
+        #
+        # This runs after codesign, not before. codesign writes its own
+        # _CodeSignature members and they inherit the caller's umask, so
+        # normalising first would leave the signature unreadable to whoever
+        # launches the app. chmod is not part of what the signature seals, so
+        # widening the modes afterwards leaves the bundle valid: verified with
+        # codesign --verify --deep --strict against a bundle signed at umask 077
+        # and then normalised.
+        _make_traversable(stage)
         _swap_in(stage, bundle)
 
     _warn_quarantine(bundle)
@@ -714,6 +834,23 @@ def _make_traversable(root):
     file every local user can rewrite inside an app they all execute. A
     published app needs none of those bits on any file.
 
+    Read bits are added to one named set of files, not to the whole tree. A
+    bundle built at umask 077 gets Contents/Info.plist and the _CodeSignature
+    members this tool's own steps write at 0600, and the desktop user who
+    launches the app cannot read them: the same "reported success, will not
+    open" failure the directory half exists to prevent. Widening every file is
+    not the way to fix that. A bundle is a directory someone else assembled,
+    and it can carry a file its owner deliberately kept at 0600; a root-run
+    install that made it world-readable in /Applications would leak it to every
+    local user, silently, as a side effect of a mode pass. So the widening is
+    keyed to the paths this tool knows must be readable and nothing else.
+
+    A file whose mode cannot be normalised is fatal rather than skipped. The
+    copy inherits the source's BSD file flags, and UF_IMMUTABLE makes the chmod
+    fail with EPERM: skipping it would publish the setuid bit the pass exists
+    to remove, silently. The flags are cleared and the chmod retried, and only
+    a file that still resists stops the install.
+
     Symlinks are never followed. install() copies them with symlinks=True, so a
     bundle can carry a link to a directory outside itself, and chmod follows
     links: a root-run install would otherwise widen the permissions on someone's
@@ -721,16 +858,17 @@ def _make_traversable(root):
     the install later fails and the bundle is rolled back. A symlinked file is
     likewise left alone: its own link bits carry no mode, and chmodding through
     it would rewrite a file outside the bundle."""
-    os.chmod(root, 0o755)
-    stack = [root]
+    _set_mode(root, 0o755)
+    stack = [(root, "")]
     while stack:
-        parent = stack.pop()
+        parent, rel_parent = stack.pop()
         try:
             names = os.listdir(parent)
         except OSError:
             continue
         for name in names:
             path = os.path.join(parent, name)
+            rel = name if not rel_parent else rel_parent + "/" + name
             try:
                 # lstat, not stat: it reports the link itself, so a symlink to a
                 # directory is neither chmodded nor descended into.
@@ -738,17 +876,68 @@ def _make_traversable(root):
             except OSError:
                 continue
             if stat.S_ISDIR(st.st_mode):
-                os.chmod(path, 0o755)
-                stack.append(path)
-            elif stat.S_ISREG(st.st_mode) and (
-                    st.st_mode & (stat.S_ISUID | stat.S_ISGID
-                                  | stat.S_IWGRP | stat.S_IWOTH)):
-                try:
-                    os.chmod(path, st.st_mode
-                             & ~(stat.S_ISUID | stat.S_ISGID
-                                 | stat.S_IWGRP | stat.S_IWOTH))
-                except OSError:
-                    continue
+                _set_mode(path, 0o755)
+                stack.append((path, rel))
+            elif stat.S_ISREG(st.st_mode):
+                mode = stat.S_IMODE(st.st_mode)
+                target = mode & ~(stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX
+                                  | stat.S_IWGRP | stat.S_IWOTH)
+                if _must_be_readable(rel):
+                    target |= stat.S_IRGRP | stat.S_IROTH
+                if target != mode:
+                    _set_mode(path, target)
+
+
+# The files a published bundle has to expose to whoever launches it. Info.plist
+# is what LaunchServices reads to find the bundle at all; the _CodeSignature
+# members are what codesign writes for itself and the kernel maps on exec; the
+# icon is what this tool writes and Finder draws. Both of the first two are
+# written by this tool's own steps, so their mode is whatever the caller's umask
+# allowed, which for a root shell is 0600. Nothing else in the tree is this
+# tool's business: everything else came from someone else's bundle, at a mode
+# they chose.
+_MUST_BE_READABLE = (
+    "Contents/Info.plist",
+    "Contents/Resources/AppIcon.icns",
+)
+_MUST_BE_READABLE_DIRS = ("Contents/_CodeSignature/",)
+
+
+def _must_be_readable(rel):
+    """Whether a bundle-relative path must be readable by the launching user."""
+    return (rel in _MUST_BE_READABLE
+            or rel.startswith(_MUST_BE_READABLE_DIRS))
+
+
+def _set_mode(path, mode):
+    """chmod that refuses to fail quietly.
+
+    A file copied out of a source bundle can arrive carrying the source's BSD
+    flags, and copytree copies UF_IMMUTABLE along with the mode. chmod on such a
+    file raises EPERM, so a caller that skipped failures would publish exactly
+    the setuid bit it was written to strip and report success. Clearing the
+    flags and retrying handles the case that actually happens; anything that
+    still resists is a bundle this tool must not publish."""
+    try:
+        os.chmod(path, mode)
+        return
+    except OSError as exc:
+        first = exc
+    # Only the owner can clear UF_* flags, and the entry was just created by
+    # this run, so this succeeds wherever clearing the bit is possible at all.
+    # os.chflags and st_flags do not exist off macOS/BSD; there the retry is
+    # skipped and the original failure is the one reported.
+    flags = getattr(os.lstat(path), "st_flags", 0)
+    if flags and hasattr(os, "chflags"):
+        with contextlib.suppress(OSError):
+            os.chflags(path, 0)
+        try:
+            os.chmod(path, mode)
+            return
+        except OSError:
+            pass
+    raise BundleError(f"could not set mode {oct(mode)} on the staged bundle "
+                      f"({first}): {path}")
 
 
 def _normalize_executable(bundle):
@@ -975,9 +1164,25 @@ def install(bundle, dest_root=None):
         os.unlink(staged)
     elif os.path.lexists(staged):
         shutil.rmtree(staged)
+    # Create the staging root ourselves at 0700 rather than letting copytree
+    # make it with the source's mode, and re-assert it the moment copytree
+    # returns. A source whose directories are group/other-writable would
+    # otherwise leave a reachable world-writable tree in the shared destination
+    # while this run copies, fingerprints and validates a 175 MB bundle, and any
+    # local user could add or replace a file in it before the commit rename
+    # publishes it. copytree copies the source directory's mode onto the
+    # destination root as its last act, so the pre-create alone only protects
+    # the copy itself; the re-assert is what keeps the tree private for the rest
+    # of the pass. Nothing else in the destination can reach the inner
+    # directories while the root is 0700, whatever modes they carry, so the
+    # residual window is the single statement between copytree's final copystat
+    # and this chmod. _make_traversable opens the tree to 0755 only once the
+    # copy is validated and about to be committed.
+    os.makedirs(staged, 0o700)
     try:
         before = _source_fingerprint(bundle)
-        shutil.copytree(bundle, staged, symlinks=True)
+        shutil.copytree(bundle, staged, symlinks=True, dirs_exist_ok=True)
+        _set_mode(staged, 0o700)
         after = _source_fingerprint(bundle)
         if before is None or after is None or before != after:
             # None is itself the "changed underneath us" answer (something
@@ -993,6 +1198,22 @@ def install(bundle, dest_root=None):
                 "the source bundle changed while it was being copied; "
                 "re-run the install once the build has finished: "
                 + bundle)
+        # Validate the staged copy before anything chmods inside it, not after.
+        # This used to run last, and _normalize_executable ran before it, so the
+        # chmod that can follow a symlinked Contents/MacOS rewrote a file outside
+        # the bundle and only then was told the bundle was unacceptable. The
+        # refusal is not a remedy: the mode change outside the bundle is already
+        # done and nothing rolls it back.
+        #
+        # It also has to run before the executable is normalised for the other
+        # reason: this is the check that the staged tree still has an executable
+        # at all, and it describes the copy that is about to replace the
+        # installed app, not just the source checked before copying. If the
+        # executable was removed from the source after that early check, both
+        # fingerprints describe the same incomplete tree and the comparison
+        # passes; re-checking the staged copy is what keeps a bundle with no
+        # executable from being published.
+        _require_bundle_layout(staged)
         # copytree preserves the source's modes, so a bundle that was never
         # published through build_bundle (an older copy, or one unpacked from
         # an archive with a restrictive umask) would install owner-only.
@@ -1009,12 +1230,6 @@ def install(bundle, dest_root=None):
         # actually launches it. Normalise the staged executable to the same 0755
         # build_bundle gives it.
         _normalize_executable(staged)
-        # Validate the copy that is about to replace the installed app, not just
-        # the source we checked before copying. If the executable was removed
-        # from the source after that early check, both fingerprints describe the
-        # same incomplete tree and the comparison passes; re-checking the staged
-        # copy is what keeps a bundle with no executable from being published.
-        _require_bundle_layout(staged)
         _swap_in(staged, dest)
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)

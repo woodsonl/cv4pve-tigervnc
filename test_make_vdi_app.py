@@ -25,6 +25,7 @@ import io
 import os
 import plistlib
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -1084,6 +1085,11 @@ class InstallTests(unittest.TestCase):
         keep = os.path.join(self.dest_root, mva._scratch_name("old", 4243))
         os.makedirs(gone)
         os.makedirs(keep)
+        # The survivor has to be a restorable bundle (Contents/Info.plist) or
+        # the sweep correctly refuses to restore it and the test proves nothing.
+        os.makedirs(os.path.join(keep, "Contents"))
+        with open(os.path.join(keep, "Contents", "Info.plist"), "wb") as fh:
+            fh.write(b"<plist/>")
         # A sentinel so the assertion can tell *which* backup landed at dest.
         with open(os.path.join(keep, "SURVIVOR"), "w") as fh:
             fh.write("the entry whose lstat succeeded")
@@ -1428,11 +1434,498 @@ class InstallTests(unittest.TestCase):
         with open(res, "w") as fh:
             fh.write("x")
         os.chmod(res, 0o0644)
-        with contextlib.redirect_stderr(io.StringIO()):
-            dest = mva.install(bundle, dest_root=self.dest_root)
-        mode = stat.S_IMODE(os.stat(os.path.join(
-            dest, "Contents", "Resources", "plain.txt")).st_mode)
+        risky = os.path.join(bundle, "Contents", "Resources", "loose-setuid")
+        with open(risky, "w") as fh:
+            fh.write("x")
+        os.chmod(risky, 0o4644)
+        # Count the chmods rather than the end mode: an unconditional chmod of
+        # a file that is already 0644 leaves 0644 behind, so the mode alone
+        # cannot tell a conditional strip from a mass chmod of a 175 MB bundle.
+        # _make_traversable is called directly so the only chmods in the count
+        # are its own, not copytree's or codesign's.
+        real_chmod = os.chmod
+        touched = []
+
+        def spy_chmod(path, mode, *a, **k):
+            touched.append(os.path.basename(str(path)))
+            return real_chmod(path, mode, *a, **k)
+
+        with mock.patch.object(mva.os, "chmod", side_effect=spy_chmod):
+            mva._make_traversable(bundle)
+        self.assertNotIn(
+            "plain.txt", touched,
+            "the mode pass chmodded a file that carried no dangerous bit")
+        self.assertIn(
+            "loose-setuid", touched,
+            "the mode pass skipped a file that did carry a dangerous bit")
+        mode = stat.S_IMODE(os.stat(res).st_mode)
         self.assertEqual(0o644, mode)
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "needs BSD file flags")
+    def test_an_immutable_setuid_source_is_normalised_or_refused(self):
+        # Value: protects=the mode strip from being silently defeated by a
+        # source file carrying UF_IMMUTABLE; copytree copies the source's BSD
+        # flags onto the staged copy, and chmod on an immutable file raises
+        # EPERM, so a pass that skipped chmod failures would publish a
+        # root-owned setuid binary into /Applications and report success;
+        # fails_when=the chmod failure is swallowed (continue / suppress)
+        # instead of clearing the flags and retrying, or refusing; why_new=the
+        # strip was written assuming chmod always works on a file this run
+        # just created; seam=real install of a bundle whose executable is 4755
+        # and UF_IMMUTABLE; no_claim=that a real cv4pve bundle ships immutable
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        exe = os.path.join(bundle, "Contents", "MacOS", mva.APP_NAME)
+        os.chmod(exe, 0o4755)
+        os.chflags(exe, stat.UF_IMMUTABLE)
+        self.addCleanup(os.chflags, exe, 0)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                dest = mva.install(bundle, dest_root=self.dest_root)
+        except mva.BundleError:
+            # Refusing is acceptable: the contract is that no setuid bit is
+            # published, either by clearing the flags and fixing the mode or
+            # by declining the whole install.
+            self.assertFalse(os.path.exists(
+                os.path.join(self.dest_root, "cv4pve-vdi.app")))
+            return
+        mode = stat.S_IMODE(os.stat(os.path.join(
+            dest, "Contents", "MacOS", mva.APP_NAME)).st_mode)
+        self.assertEqual(0, mode & 0o7000,
+                         f"an immutable source smuggled a setuid bit into "
+                         f"the published bundle: {oct(mode)}")
+
+    def test_a_non_bundle_backup_is_never_restored_over_the_app(self):
+        # Value: protects=the user's last working bundle during recovery; the
+        # restore renames the newest backup onto dest and deletes the other
+        # candidates, so choosing a plain file at a backup name (a shape the
+        # swap itself creates when dest holds a stray file) reports "the last
+        # complete bundle was restored", puts a file where the app was, and
+        # destroys the real backup in the same pass; fails_when=the newest
+        # candidate is restored without checking it is a bundle; why_new=the
+        # restore predates any notion of what a backup name can hold;
+        # seam=_sweep_stale with a plain file newer than a real bundle;
+        # no_claim=that the plain file's origin matters
+        good = mva.build_bundle(self.binary, self.tmp)
+        good_name = mva._scratch_name("old", 999)
+        os.rename(good, os.path.join(self.dest_root, good_name))
+        bad_name = mva._scratch_name("old", 1)
+        with open(os.path.join(self.dest_root, bad_name), "w") as fh:
+            fh.write("not a bundle")
+        # The plain file was created last, so its ctime makes it the newest.
+        self.assertGreater(
+            os.stat(os.path.join(self.dest_root, bad_name)).st_ctime,
+            os.stat(os.path.join(self.dest_root, good_name)).st_ctime)
+        dest = os.path.join(self.dest_root, "cv4pve-vdi.app")
+        with contextlib.redirect_stderr(io.StringIO()):
+            mva._sweep_stale(self.dest_root, dest)
+        self.assertFalse(os.path.isfile(dest),
+                         "a plain file was restored as the app")
+        self.assertTrue(os.path.isdir(os.path.join(self.dest_root, good_name))
+                        or os.path.isdir(dest),
+                        "the real backup was deleted without being restored")
+        if os.path.isdir(dest):
+            self.assertTrue(os.path.isfile(os.path.join(
+                dest, "Contents", "Info.plist")))
+
+    def test_sweep_spares_an_entry_it_could_not_assess(self):
+        # Value: protects=a live run's entry from being deleted on the strength
+        # of a lookup that never answered; an entry whose lstat failed is in
+        # neither the live nor the dead set, and defaulting that to "dead"
+        # deletes a concurrent install's staging copy; fails_when=the delete
+        # pass defaults an unassessed entry to deletable; why_new=the sweep
+        # always treated a failed lstat as "skip this entry for restore" and
+        # silently also as "safe to delete"; seam=os.lstat failing for one
+        # scratch entry while the sweep runs for real; no_claim=that the entry
+        # is ever reclaimed by this pass
+        ghost = os.path.join(self.dest_root, mva._scratch_name("new", 4322))
+        os.makedirs(ghost)
+        dest = os.path.join(self.dest_root, "cv4pve-vdi.app")
+        os.makedirs(dest)
+        real_lstat = os.lstat
+        ghost_name = os.path.basename(ghost)
+
+        def flaky_lstat(path, *a, **k):
+            # The selection pass lstats each entry once; failing that lookup
+            # leaves the entry unassessed, which is the state under test.
+            if os.path.basename(str(path)) == ghost_name:
+                raise FileNotFoundError(2, "gone", str(path))
+            return real_lstat(path, *a, **k)
+
+        with mock.patch.object(mva.os, "lstat", side_effect=flaky_lstat), \
+                contextlib.redirect_stderr(io.StringIO()):
+            mva._sweep_stale(self.dest_root, dest)
+        self.assertTrue(os.path.isdir(ghost),
+                        "the sweep deleted an entry whose lstat never answered")
+
+    def test_a_dangling_link_at_the_target_does_not_strand_the_backup(self):
+        # Value: protects=the recovery path from the same dead end the swap was
+        # fixed for: exists() answers False for a dangling link at dest, so the
+        # restore rename fails ENOTDIR, the sweep returns early, and every
+        # later run repeats that before _swap_in can help, stranding the user's
+        # last bundle under a scratch name forever; fails_when=the restore
+        # branch tests exists(dest) and never clears the link; why_new=the
+        # swap-side fix did not cover the sweep-side rename; seam=_sweep_stale
+        # with a dangling link at dest and one orphaned real bundle;
+        # no_claim=that users create such links
+        dest = os.path.join(self.dest_root, "cv4pve-vdi.app")
+        os.symlink(os.path.join(self.tmp, "never-created"), dest)
+        good = mva.build_bundle(self.binary, self.tmp)
+        os.rename(good, os.path.join(self.dest_root,
+                                     mva._scratch_name("old", 5150)))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            mva._sweep_stale(self.dest_root, dest)
+        self.assertTrue(os.path.isdir(dest),
+                        "the backup was not restored past the dangling link: "
+                        + err.getvalue())
+        self.assertTrue(os.path.isfile(os.path.join(
+            dest, "Contents", "Info.plist")))
+
+    def test_the_files_a_launcher_needs_are_published_readable(self):
+        # Value: protects=the published bundle from carrying a 0600 Info.plist
+        # or _CodeSignature member when the build ran under a restrictive umask;
+        # the desktop user who launches the app must read those to launch it at
+        # all, and both are written by this tool's own steps, so their mode is
+        # whatever the caller's umask allowed; fails_when=_make_traversable
+        # widens directories and strips dangerous bits but never adds the
+        # group/other read bits to the named paths; why_new=every other mode
+        # test starts from 0644 or 0666, both already world-readable, so none
+        # reaches the widening; seam=_make_traversable called directly on a
+        # bundle whose Info.plist and _CodeSignature member are 0600;
+        # no_claim=that any file in the tree may be widened
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        plist = os.path.join(bundle, "Contents", "Info.plist")
+        os.chmod(plist, 0o600)
+        cs_dir = os.path.join(bundle, "Contents", "_CodeSignature")
+        os.makedirs(cs_dir, exist_ok=True)
+        member = os.path.join(cs_dir, "CodeResources")
+        with open(member, "w") as fh:
+            fh.write("x")
+        os.chmod(member, 0o600)
+        mva._make_traversable(bundle)
+        for path in (plist, member):
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            self.assertTrue(mode & stat.S_IRGRP and mode & stat.S_IROTH,
+                            f"{os.path.basename(path)} stayed unreadable to "
+                            f"the user who launches the app: {oct(mode)}")
+            self.assertFalse(mode & (stat.S_IWGRP | stat.S_IWOTH),
+                             f"widening the read bits also widened write: "
+                             f"{oct(mode)}")
+
+    def test_a_private_file_in_the_bundle_is_not_made_world_readable(self):
+        # Value: protects=a file the bundle's author deliberately kept at 0600
+        # from being published world-readable in /Applications by a root
+        # process; the bundle is a tree someone else assembled, and a mode pass
+        # that widens every file it walks would leak a stray key or credential
+        # to every local user as a silent side effect; fails_when=_make_traversable
+        # adds the read bits to the whole tree rather than to the named paths a
+        # launch needs; why_new=the read-bit widening was first written
+        # unscoped, and no test held it to the paths that actually need it;
+        # seam=_make_traversable called directly on a bundle holding a 0600
+        # resource that is not one of the named paths; no_claim=that cv4pve
+        # ships such a file today (the guard is what makes that irrelevant)
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        priv = os.path.join(bundle, "Contents", "Resources", "id_rsa")
+        with open(priv, "w") as fh:
+            fh.write("SECRET")
+        os.chmod(priv, 0o600)
+        mva._make_traversable(bundle)
+        mode = stat.S_IMODE(os.stat(priv).st_mode)
+        self.assertFalse(mode & (stat.S_IROTH | stat.S_IRGRP),
+                         f"a deliberately private file was published "
+                         f"readable to every local user: {oct(mode)}")
+
+    def test_the_staged_tree_is_private_before_the_validation_walk(self):
+        # Value: protects=the shared destination (normally /Applications) from
+        # holding a reachable group/other-writable staging tree while install
+        # fingerprints and validates a copied bundle. copytree copies the
+        # source directory's mode onto the staged root as its last act, so the
+        # 0700 pre-create only protects the copy itself; the re-assert after
+        # copytree returns is what keeps the tree private for the second
+        # fingerprint walk and the validation that follow; fails_when=the
+        # staged root is left at whatever mode the source carried once copytree
+        # finishes; why_new=the exposure window is between copytree's final
+        # copystat and _make_traversable, which no creation-time spy can see;
+        # seam=_source_fingerprint spied during a real install of a 0777 source
+        # tree, reading the staged root's mode at the moment the walk runs;
+        # no_claim=that a real cv4pve bundle is ever 0777
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        for parent, dirs, _files in os.walk(bundle):
+            os.chmod(parent, 0o777)
+        seen = []
+
+        def record(when):
+            for entry in os.listdir(self.dest_root):
+                if mva._SCRATCH_PREFIX not in entry:
+                    continue
+                path = os.path.join(self.dest_root, entry)
+                with contextlib.suppress(OSError):
+                    seen.append((when, entry,
+                                 stat.S_IMODE(os.lstat(path).st_mode)))
+
+        real_fingerprint = mva._source_fingerprint
+
+        def spy_fingerprint(root):
+            # The second walk runs after the copy and before validation, which
+            # is the window copytree's final copystat would otherwise open.
+            record("walk")
+            return real_fingerprint(root)
+
+        real_copytree = shutil.copytree
+
+        def spy_copytree(src, dst, *a, **k):
+            # Entering the copy: the staging root exists only because this run
+            # made it, so this is the pre-create's own moment.
+            record("copy")
+            return real_copytree(src, dst, *a, **k)
+
+        with mock.patch.object(mva, "_source_fingerprint",
+                               side_effect=spy_fingerprint), \
+                mock.patch.object(mva.shutil, "copytree",
+                                  side_effect=spy_copytree), \
+                contextlib.redirect_stderr(io.StringIO()):
+            dest = mva.install(bundle, dest_root=self.dest_root)
+        staged = [(w, m) for (w, name, m) in seen
+                  if mva._is_scratch_name(name)]
+        self.assertTrue([x for x in staged if x[0] == "copy"],
+                        "the staging root was not private at the moment the "
+                        "copy began, so the pre-create is gone")
+        self.assertTrue([x for x in staged if x[0] == "walk"],
+                        "no staged entry was observed during the walks, so "
+                        "the guard moved somewhere the test cannot see")
+        # Private, not merely unwritable. Until the copy is validated the tree
+        # must be unreachable by anyone else: a root that is world-readable but
+        # read-only still lets another user traverse in and reach the inner
+        # directories copytree has already given the source's 0777, which is the
+        # write this guard exists to prevent.
+        for when, mode in staged:
+            self.assertFalse(
+                mode & (stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH
+                        | stat.S_IWGRP | stat.S_IXOTH | stat.S_IWOTH),
+                f"the staged tree was reachable by other users at "
+                f"{oct(mode)} during the {when} phase, while a 0777 source "
+                f"was being copied into it")
+        self.assertEqual(0o755, stat.S_IMODE(os.stat(dest).st_mode),
+                         "the published bundle did not end up traversable")
+
+    def test_a_target_the_tool_cannot_clear_keeps_the_backups(self):
+        # Value: protects=the last working bundle when the install target holds
+        # a dangling link this run cannot remove; the restore branch then fails
+        # its rename and returns with every candidate intact, whereas treating
+        # the link as "nothing installed here" would fall through to the delete
+        # pass and destroy the backups behind a target they can never reach;
+        # fails_when=the branch tests lexists(dest), so an uncleared link reads
+        # as absent and the sweep skips straight to deleting; why_new=the
+        # dangling-link clear is best effort and can fail on a read-only or
+        # immutable parent; seam=_sweep_stale with the clear forced to fail and
+        # one orphaned real bundle; no_claim=that an uncleared link is common
+        dest = os.path.join(self.dest_root, "cv4pve-vdi.app")
+        os.symlink(os.path.join(self.tmp, "nowhere"), dest)
+        good = mva.build_bundle(self.binary, self.tmp)
+        good_name = mva._scratch_name("old", 6100)
+        os.rename(good, os.path.join(self.dest_root, good_name))
+        with mock.patch.object(mva, "_clear_dangling_dest",
+                               side_effect=PermissionError(13, "read-only")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            mva._sweep_stale(self.dest_root, dest)
+        self.assertTrue(
+            os.path.isdir(os.path.join(self.dest_root, good_name)),
+            "the backup was deleted behind a target this run could not clear: "
+            + err.getvalue())
+        self.assertIn("could not be restored", err.getvalue())
+
+    def test_a_symlinked_backup_is_never_promoted_to_the_app(self):
+        # Value: protects=the launch path from an entry someone else planted
+        # at a scratch backup name; the names are predictable and /Applications
+        # is group-writable without a sticky bit, so any admin user may create
+        # one and pick a pid tag no live process owns; the restore renames the
+        # accepted candidate onto the target and deletes every other, so a
+        # promoted link puts attacker content where every user's LaunchServices
+        # resolves the app while destroying the genuine bundle; fails_when=the
+        # candidate check uses isdir/isfile, which follow links, so one link at
+        # the entry or at Contents makes any directory pass; why_new=the check
+        # was written to reject plain files and never enumerated links;
+        # seam=_sweep_stale with a symlinked backup newer than a real bundle;
+        # no_claim=that unshared scratch space is safe without this
+        dest = os.path.join(self.dest_root, "cv4pve-vdi.app")
+        good = mva.build_bundle(self.binary, self.tmp)
+        good_name = mva._scratch_name("old", 7100)
+        os.rename(good, os.path.join(self.dest_root, good_name))
+        # The planted entry: a link at a backup name pointing at a directory
+        # that looks like a bundle from the outside.
+        decoy = os.path.join(self.tmp, "decoy")
+        os.makedirs(os.path.join(decoy, "Contents"))
+        with open(os.path.join(decoy, "Contents", "Info.plist"), "w") as fh:
+            fh.write("planted")
+        link = os.path.join(self.dest_root, mva._scratch_name("old", 7101))
+        os.symlink(decoy, link)
+        with contextlib.redirect_stderr(io.StringIO()):
+            mva._sweep_stale(self.dest_root, dest)
+        self.assertFalse(os.path.islink(dest),
+                         "a symlinked backup was promoted to the app path")
+        self.assertTrue(os.path.isdir(os.path.join(self.dest_root, good_name))
+                        or (os.path.isdir(dest) and not os.path.islink(dest)),
+                        "the genuine backup was deleted for a planted link")
+
+    def test_a_foreign_owned_backup_is_never_promoted_to_the_app(self):
+        # Value: protects=the same promotion from the shape a link check
+        # cannot see: a real directory, real Contents/Info.plist, owned by
+        # another uid, staged by another user into the shared destination;
+        # whatever gets launched under every user's account must have been
+        # staged by root or by this run, because a bundle this tool staged
+        # cannot be owned by anyone else; fails_when=the candidate check
+        # validates the tree shape but not whose tree it is; why_new=ownership
+        # was never part of the restore contract until the promotion was
+        # recognised as one; seam=_is_restorable_bundle with the owner's uid
+        # forced (root, where the root row is the permissive half of the
+        # contract, and non-root, where the foreign row must be refused);
+        # no_claim=that foreign-owned scratch is common on single-user machines
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        self.assertTrue(mva._is_restorable_bundle(bundle),
+                        "a bundle owned by this uid must be restorable")
+        # Reading the entry as owned by someone else is the same thing that
+        # happens when another user stages it into the shared destination.
+        with mock.patch.object(os, "geteuid", return_value=4321):
+            self.assertFalse(
+                mva._is_restorable_bundle(bundle),
+                "a candidate owned by another uid must never be promoted")
+        # And a root-owned entry is acceptable to root, which is the row that
+        # makes the check usable rather than a blanket refusal.
+        def root_owned(path, *a, **k):
+            st = os.stat(path)
+            return mock.Mock(st_mode=st.st_mode, st_uid=0)
+
+        with mock.patch.object(mva.os, "lstat", side_effect=root_owned):
+            self.assertTrue(mva._is_restorable_bundle(bundle),
+                            "a root-staged bundle must be restorable by root")
+
+    def test_the_staged_layout_guard_precedes_the_executable_chmod(self):
+        # Value: protects=a file outside the bundle from having its mode
+        # rewritten by an install that then refuses the bundle. The staged
+        # tree's Contents/MacOS can be a link (copytree copies links as links)
+        # and chmod follows links, so normalising the executable first widens a
+        # victim outside the bundle; the later refusal does not roll the chmod
+        # back, so ordering is the only defence. install() cannot drive this
+        # shape end to end: its source-side guard refuses the same bundle
+        # before copying, so the seam is the two staged-copy steps in the order
+        # install() runs them; fails_when=_normalize_executable runs before
+        # _require_bundle_layout on the staged copy; why_new=the order was
+        # chosen for error messages and never checked against what each step
+        # writes; seam=_require_bundle_layout then _normalize_executable on a
+        # staged tree whose MacOS is a link out; no_claim=that links inside a
+        # real cv4pve bundle occur
+        staged = mva.build_bundle(self.binary, self.tmp)
+        victim = os.path.join(self.tmp, "victim-dir")
+        os.makedirs(victim)
+        victim_exe = os.path.join(victim, mva.APP_NAME)
+        with open(victim_exe, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        os.chmod(victim_exe, 0o600)
+        real_macos = os.path.join(staged, "Contents", "MacOS")
+        shutil.rmtree(real_macos)
+        os.symlink(victim, real_macos)
+
+        with self.assertRaises(mva.BundleError) as ctx:
+            mva._require_bundle_layout(staged)
+        self.assertIn("outside the bundle", str(ctx.exception))
+        self.assertEqual(
+            0o600, stat.S_IMODE(os.stat(victim_exe).st_mode),
+            "the layout guard itself reached through the link")
+        # The escape is real: this is the step that would have run first, and
+        # it does widen the victim. Pinning it here is what makes the order a
+        # tested contract rather than a comment.
+        mva._normalize_executable(staged)
+        self.assertNotEqual(
+            0o600, stat.S_IMODE(os.stat(victim_exe).st_mode),
+            "_normalize_executable no longer escapes through a symlinked "
+            "MacOS, so this ordering test is guarding nothing")
+
+    def test_a_live_symlink_at_the_target_is_refused_not_consumed(self):
+        # Value: protects=a symlink someone put at the install target on
+        # purpose (pointing the installed name at a build directory is how
+        # people develop against an app). Before the refusal, the swap moved it
+        # to a scratch name and deleted it on success, and the sweep would not
+        # return it because it had been renamed to a scratch name and then
+        # removed as garbage; following the link instead would have written
+        # outside the destination the run was asked to touch; fails_when=the
+        # swap treats any existing dest as a previous bundle and moves it
+        # aside; why_new=the swap was written against dest being a bundle or
+        # nothing; seam=real install with a live symlink at the target;
+        # no_claim=that many users keep such a link
+        target = os.path.join(self.tmp, "dev-build.app")
+        os.makedirs(os.path.join(target, "Contents"))
+        dest = os.path.join(self.dest_root, "cv4pve-vdi.app")
+        os.symlink(target, dest)
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(mva.BundleError) as ctx:
+            mva.install(bundle, dest_root=self.dest_root)
+        self.assertIn("symlink", str(ctx.exception))
+        self.assertTrue(os.path.islink(dest),
+                        "the install consumed the user's symlink at the target")
+        self.assertEqual(os.path.realpath(dest), os.path.realpath(target))
+        self.assertEqual(
+            [e for e in os.listdir(self.dest_root)
+             if e.startswith(mva._SCRATCH_PREFIX)], [],
+            "the refusal left scratch behind")
+
+    def test_a_nested_out_dir_is_refused(self):
+        # Value: protects=the user's working app from losing its signature;
+        # --out defaults to the binary's directory and the documented rewrap
+        # points --binary inside the installed bundle, so the default publishes
+        # a second bundle inside Contents/MacOS; a failed run leaves it there
+        # and codesign --verify fails on the app the user is running;
+        # fails_when=build_bundle accepts any out_dir; why_new=the rewrap flow
+        # and the default were each reasonable and their combination was not
+        # checked; seam=build_bundle with out_dir inside a published bundle;
+        # no_claim=that any legitimate flow needs a bundle inside a bundle
+        published = mva.build_bundle(self.binary, self.tmp)
+        nested_out = os.path.join(published, "Contents", "MacOS")
+        with self.assertRaises(mva.BundleError) as ctx:
+            mva.build_bundle(self.binary, nested_out)
+        self.assertIn("inside an existing bundle", str(ctx.exception))
+        # The ordinary out_dir still works (the guard must not be a blanket
+        # refusal of every path that happens to end in .app's parent).
+        again = mva.build_bundle(self.binary, self.tmp)
+        self.assertTrue(os.path.isdir(again))
+
+    def test_a_non_runnable_executable_is_refused(self):
+        # Value: protects=/Applications from a bundle whose main executable
+        # cannot be run; install replaces the working app, so publishing an
+        # unrunnable one leaves the user with no app at all; fails_when=the
+        # os.access(exe, X_OK) guard is dropped, and a 0644 executable passes
+        # every other shape check; why_new=the neighbouring mode tests use 0700
+        # and 0775, both still executable by the owner, so none of them reaches
+        # the guard; seam=real install of a bundle whose executable is 0644;
+        # no_claim=that macOS would launch such a bundle
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        os.chmod(os.path.join(bundle, "Contents", "MacOS", mva.APP_NAME),
+                 0o644)
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(mva.BundleError) as ctx:
+            mva.install(bundle, dest_root=self.dest_root)
+        self.assertIn("runnable", str(ctx.exception))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.dest_root, "cv4pve-vdi.app")))
+
+    def test_a_truncated_info_plist_is_refused(self):
+        # Value: protects=the one-error-line contract from a half-written
+        # Info.plist; plistlib raises ExpatError on truncated XML and ExpatError
+        # is not a ValueError, so a handler that names only ValueError lets it
+        # escape main() as a traceback; fails_when=the parse guard catches only
+        # ValueError; why_new=the other plist tests feed non-plist bytes or a
+        # wrong-shaped root, both of which raise the ValueError half;
+        # seam=_require_bundle_layout on a bundle whose Info.plist is valid XML
+        # cut in half; no_claim=that truncated plists are common
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        plist = os.path.join(bundle, "Contents", "Info.plist")
+        with open(plist, "rb") as fh:
+            data = fh.read()
+        with open(plist, "wb") as fh:
+            fh.write(data[:len(data) // 2])
+        with self.assertRaises(mva.BundleError) as ctx:
+            mva._require_bundle_layout(bundle)
+        self.assertIn("Info.plist", str(ctx.exception))
 
     def test_two_failed_source_walks_do_not_publish(self):
         # Value: protects=the mixed-generation guard from answering "nothing
@@ -1507,6 +2000,28 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(
             got, "Contents", "Info.plist")))
 
+    def test_normalising_widens_without_narrowing(self):
+        # Value: protects=an intentionally group-writable executable, and any
+        # bit beyond the ones a published app needs, from being narrowed to a
+        # flat 0755; fails_when=the helper assigns 0755 unconditionally instead
+        # of widening read/execute and clearing only the setuid family;
+        # why_new=the install-path 0775 test was replaced by the setuid tests
+        # and this contract lost its only pin; seam=_normalize_executable
+        # called directly on a 0775 executable, and on a 0700 one;
+        # no_claim=that any bundle this tool builds is ever 0775
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        exe = os.path.join(bundle, "Contents", "MacOS", mva.APP_NAME)
+        os.chmod(exe, 0o775)
+        mva._normalize_executable(bundle)
+        self.assertEqual(0o775, stat.S_IMODE(os.stat(exe).st_mode),
+                         "a 0775 executable must not be narrowed to 0755")
+        os.chmod(exe, 0o700)
+        mva._normalize_executable(bundle)
+        mode = stat.S_IMODE(os.stat(exe).st_mode)
+        self.assertTrue(mode & stat.S_IROTH and mode & stat.S_IXOTH,
+                        f"a 0700 executable must come up world-runnable, "
+                        f"got {oct(mode)}")
+
     def test_a_symlinked_executable_is_not_chmodded_through(self):
         # Value: protects=a file outside the bundle from having its mode
         # rewritten by an install; the executable may be a link, and chmod
@@ -1548,6 +2063,46 @@ class InstallTests(unittest.TestCase):
         mode = stat.S_IMODE(os.stat(exe).st_mode)
         self.assertEqual(0, mode & 0o7000, f"{oct(mode)} still carries a "
                                            f"setuid/setgid/sticky bit")
+
+    def test_an_icns_entry_declaring_zero_length_is_refused(self):
+        # Value: protects=the ICNS table walk from spinning forever on a
+        # container whose entry declares a length below its own 8-byte header;
+        # the walk advances by the declared length, so a 0 or 4 makes no
+        # progress and the loop never reaches the end of the file; fails_when=
+        # only the overrun check (offset + length > size) is kept and the
+        # length < 8 floor is dropped, so a hand-built or corrupt .icns hangs
+        # the build instead of refusing it; why_new=every other ICNS test uses a
+        # truthful or an over-long length, so none of them can see the floor;
+        # seam=_require_icns_magic called directly on a hand-built container;
+        # no_claim=that iconutil ever emits such an entry
+        for declared in (0, 4):
+            body = b"ic07" + struct.pack(">I", declared)
+            path = os.path.join(self.tmp, f"zero-{declared}.icns")
+            with open(path, "wb") as fh:
+                fh.write(b"icns" + struct.pack(">I", 8 + len(body)) + body)
+            # Bounded on purpose. Without the length floor the walk advances by
+            # the declared length and never reaches the end of the file, so the
+            # regression this pins shows up as a hang; an alarm turns that into a
+            # failure inside the suite's own time budget instead of a cancelled
+            # CI leg. SIGALRM exists on both CI platforms; where it does not, the
+            # guard is skipped rather than the test dropped.
+            if not hasattr(signal, "SIGALRM"):
+                self.skipTest("no SIGALRM on this platform")
+
+            def _expired(signum, frame):
+                raise AssertionError(
+                    f"_icns_table spun without progress on a declared length "
+                    f"of {declared}")
+
+            old_handler = signal.signal(signal.SIGALRM, _expired)
+            signal.setitimer(signal.ITIMER_REAL, 5.0)
+            try:
+                with self.assertRaises(mva.BundleError,
+                                       msg=f"length {declared}"):
+                    mva._require_icns_magic(path)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, old_handler)
 
     def test_a_plist_whose_root_is_not_a_dictionary_is_refused(self):
         # Value: protects=the CLI's one-line error contract from a valid plist
@@ -2362,12 +2917,36 @@ class ScratchOwnershipTests(unittest.TestCase):
         with mock.patch.object(mva.subprocess, "run",
                                side_effect=OSError(2, "no ps")):
             self.assertIsNone(mva._process_age_seconds(self.owner))
-        for proc in (subprocess.CompletedProcess(["ps"], 1, "", "bad pid"),
+        # The nonzero-exit row carries a *parseable* age, so only the exit
+        # status can answer None: with unparseable stdout the parse would
+        # reject it and the returncode guard could be deleted unnoticed.
+        for proc in (subprocess.CompletedProcess(
+                ["ps"], 1, "00:05", "operation not permitted"),
                      subprocess.CompletedProcess(["ps"], 0, "howdy", "")):
             with mock.patch.object(mva.subprocess, "run", return_value=proc):
                 self.assertIsNone(mva._process_age_seconds(self.owner),
                                   f"ps exit {proc.returncode} "
                                   f"{proc.stdout!r} is not an age")
+
+    def test_pid_alive_reads_the_three_os_kill_answers(self):
+        # Value: protects=a live scratch entry owned by another user's process
+        # from being swept as an orphan; os.kill raises PermissionError (EPERM)
+        # when the pid exists but belongs to someone else, and reading that as
+        # "dead" deletes a running install's backup; fails_when=the EPERM branch
+        # returns False; why_new=every ownership test patches _pid_alive out, so
+        # the helper's own body has never run under test; seam=_pid_alive called
+        # directly with os.kill patched to each of its three outcomes;
+        # no_claim=that a real foreign pid can be signalled here
+        with mock.patch.object(mva.os, "kill",
+                               side_effect=PermissionError(1, "denied")):
+            self.assertTrue(mva._pid_alive(4321),
+                            "EPERM means the pid exists and is alive")
+        with mock.patch.object(mva.os, "kill",
+                               side_effect=ProcessLookupError(3, "gone")):
+            self.assertFalse(mva._pid_alive(4321),
+                             "ESRCH means the owner is gone")
+        with mock.patch.object(mva.os, "kill", return_value=None):
+            self.assertTrue(mva._pid_alive(4321))
 
     def test_a_pause_after_the_ps_sample_does_not_evict_a_live_owner(self):
         # Value: protects a fresh entry owned by a just-started process from
@@ -2531,6 +3110,30 @@ class ScratchOwnershipTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_out_defaults_to_the_binaries_directory(self):
+        # Value: protects=the documented default ("beside the binary") from
+        # silently becoming the working directory, which would scatter bundles
+        # wherever the tool happened to be run from; fails_when=the default is
+        # os.getcwd() rather than the binary's dirname; why_new=every other CLI
+        # test passes --out explicitly, so none of them reads the default;
+        # seam=main() called with --binary inside a subdirectory and no --out;
+        # no_claim=that the default is the friendliest possible choice
+        tmp = tempfile.mkdtemp()
+        try:
+            sub = os.path.join(tmp, "downloads")
+            os.makedirs(sub)
+            binary = os.path.join(sub, "cv4pve-vdi")
+            _fake_binary(binary)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = mva.main(["--binary", binary])
+            self.assertEqual(0, rc)
+            self.assertEqual(os.path.join(sub, "cv4pve-vdi.app"),
+                             out.getvalue().strip())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def tearDown(self):
         # A test that made a directory unwritable must not leave it that way
         # for the rmtree the test itself does.
