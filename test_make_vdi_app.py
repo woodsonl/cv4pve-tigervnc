@@ -1840,6 +1840,25 @@ class InstallTests(unittest.TestCase):
             "_normalize_executable no longer escapes through a symlinked "
             "MacOS, so this ordering test is guarding nothing")
 
+    def test_a_symlinked_dest_root_inside_the_bundle_is_refused(self):
+        # Value: protects=the source bundle from copytree walking into its own
+        # output when dest_root is reached through a symlink that resolves
+        # inside the bundle; the containment guard used abspath while the
+        # self-install guard used realpath, so a symlinked root shared no
+        # abspath prefix with the bundle, slipped past both, and copytree
+        # copied the copy until it failed as a raw shutil error; fails_when=the
+        # containment test compares unresolved paths; why_new=the two guards
+        # were written independently and never reconciled on resolution;
+        # seam=install with dest_root a symlink into the bundle's Contents;
+        # no_claim=that users symlink install roots often
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        linkroot = os.path.join(self.tmp, "linkroot")
+        os.symlink(os.path.join(bundle, "Contents"), linkroot)
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(mva.BundleError) as ctx:
+            mva.install(bundle, dest_root=linkroot)
+        self.assertIn("inside the source bundle", str(ctx.exception))
+
     def test_a_live_symlink_at_the_target_is_refused_not_consumed(self):
         # Value: protects=a symlink someone put at the install target on
         # purpose (pointing the installed name at a build directory is how

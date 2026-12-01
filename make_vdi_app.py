@@ -1137,10 +1137,19 @@ def install(bundle, dest_root=None):
     dest_root = os.path.abspath(dest_root)
     bundle = os.path.abspath(bundle)
     dest = os.path.join(dest_root, APP_NAME + ".app")
+    # Both containment guards compare resolved paths. abspath only collapses
+    # ".." and a trailing slash, so a dest_root reached through a symlink that
+    # points inside the bundle shares no prefix with the bundle's abspath and
+    # slips past a prefix test, after which copytree walks into its own output
+    # and fails as a raw shutil error rather than a refusal. The self-install
+    # guard already resolved; the containment guard has to resolve the same way
+    # or the two guards disagree about which one applies.
+    real_dest_root = os.path.realpath(dest_root)
+    real_bundle = os.path.realpath(bundle)
     if os.path.realpath(bundle) == os.path.realpath(dest):
         raise BundleError(f"the bundle is already at the install target: {dest}")
-    common = os.path.commonpath([bundle, dest_root])
-    if common == bundle:
+    if real_dest_root == real_bundle \
+            or real_dest_root.startswith(real_bundle + os.sep):
         # Staging inside the source makes copytree walk into its own output and
         # copy the copy until the disk fills. The check above only covers the
         # exact self-install; this covers any destination inside the bundle.
