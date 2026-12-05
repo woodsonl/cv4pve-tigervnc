@@ -512,6 +512,11 @@ def build_viewer_argv(viewer, passwd_file, port):
     # share=allow-exclusive) honors that by disconnecting every other viewer.
     # Without this flag, each new console window kills every existing session
     # for the same VM.
+    # -ReconnectOnError=0: the viewer's own reconnect re-dials the address it
+    # was given, which is our local bridge, and a bridge whose websocket has
+    # already closed can never answer it. Left on, it offers the user a
+    # reconnect that cannot work. pve_console.py owns retries instead, with a
+    # freshly minted ticket and a fresh bridge.
     return [
         viewer,
         "-passwd",
@@ -519,6 +524,7 @@ def build_viewer_argv(viewer, passwd_file, port):
         "-SecurityTypes",
         "VncAuth",
         "-Shared",
+        "-ReconnectOnError=0",
         f"127.0.0.1::{port}",
     ]
 

@@ -15,7 +15,9 @@ VNC ticket exactly as the PVE web console does.
   1. mint a websocket VNC ticket over SSH (pvesh vncproxy),
   2. connect the websocket to pveproxy's vncwebsocket endpoint,
   3. listen on a local port, write the .vv, and run the wrapper,
-  4. relay bytes both ways until the viewer exits, then clean up.
+  4. relay bytes both ways until the viewer exits, then clean up,
+  5. if PVE ended the session rather than the user closing the window, mint a
+     fresh ticket and start again (--no-reconnect turns this off).
 
 Security properties inherited from the wrapper: the ticket never enters
 argv, env, or logs; the .vv is deleted as soon as the wrapper reads it;
@@ -264,40 +266,97 @@ def ws_connect(host, port, node, vmid, vnc, api_ticket, validate_cert):
 # --------------------------------------------------------------------------
 
 
+# A dropped console is normal in PVE's life (a backup snapshot pauses the
+# agent, a host task restarts the bridge, the ticket's websocket times out),
+# so the launcher re-mints a ticket and re-bridges rather than leaving a dead
+# window. The bound keeps a genuinely gone VM from turning the launcher into a
+# mint-ssh loop.
+_RECONNECT_MAX = 5
+_RECONNECT_DELAY_S = 2.0
+# A session that ran at least this long was a working console, so the next
+# drop starts a fresh budget rather than drawing down a lifetime one. PVE's
+# idle timeout is roughly fifteen minutes, which ordinary use hits routinely.
+# The floor is what keeps the bound meaningful: a VM that is really gone fails
+# at the mint in well under a second, so its attempts never reset and the loop
+# still stops. Worst case for a long-lived session that keeps dropping is one
+# mint per minute, which is not a loop worth stopping.
+_RECONNECT_RESET_S = 60.0
+
+
+class _DropSignal(threading.Event):
+    """An Event that remembers the instant it was first set.
+
+    A dropped session's measured length has to stop when the drop was observed,
+    not when the viewer finally exits: the viewer is stopped after a drop, and a
+    slow exit there would count as console time and could push a session just
+    under the reset floor over it.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.at = None
+
+    def set(self):
+        if self.at is None:
+            self.at = time.monotonic()
+        super().set()
+
+
 def bridge_and_launch(vnc, api_ticket, args):
+    """Bridge one PVE websocket to a local VNC listener and run the viewer.
+
+    Returns (viewer_exit_code, ended_by_server, seconds). ended_by_server is
+    True when the PVE side closed the websocket before the viewer exited, which
+    is the signal the caller needs to tell a dropped session from a closed
+    window. seconds is how long the established bridge carried the console,
+    measured from the moment the viewer's connection was accepted and both
+    pumps started. Ticket minting, the websocket handshake, and the wait for
+    the viewer to dial in are setup, not session time, and are deliberately
+    outside that measurement: a caller deciding whether this was a working
+    console must not be able to reach its threshold by being slow. Reaching
+    the return at all means the bridge was established; every earlier failure
+    raises instead.
+    """
     sock, pending = ws_connect(args.host, args.port, args.node, args.vmid,
                                vnc, api_ticket, args.validate_cert)
     reader = WsReader(sock, pending)
+    # Set before the server-side pump ends its read loop for a reason that was
+    # not our doing; see ws_to_tcp.
+    server_closed = _DropSignal()
+    # Set when the viewer's side of the bridge goes away first, because the
+    # CLOSE frame we then send makes the server say goodbye too, and that
+    # goodbye must not be mistaken for a drop the launcher should retry.
+    viewer_gone = threading.Event()
 
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(1)
-    local_port = listener.getsockname()[1]
-
-    vv_dir = tempfile.mkdtemp(prefix="pve-console-")
-    vv_path = os.path.join(vv_dir, "console.vv")
-    with open(vv_path, "w") as fh:
-        fh.write("[virt-viewer]\ntype=vnc\nhost=127.0.0.1\n"
-                 f"port={local_port}\npassword={vnc['ticket']}\n"
-                 f"title=VNC: VM {args.vmid}\ndelete-this-file=1\n")
-
-    wrapper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "cv4pve_tigervnc_wrapper.py")
-    env = dict(os.environ)
-    if args.viewer:
-        env["CV4PVE_TIGERVNC_VIEWER"] = args.viewer
-    try:
-        viewer = subprocess.Popen([sys.executable, wrapper, vv_path], env=env)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.unlink(vv_path)
-        with contextlib.suppress(OSError):
-            os.rmdir(vv_dir)
-        listener.close()
-        sock.close()
-        raise
+    # Everything allocated below is released by the single finally at the end,
+    # which is why each handle starts as None: a signal or an OSError landing
+    # between the websocket connecting and the viewer launching would otherwise
+    # leak the listener and the .vv file, which holds the session ticket in
+    # plaintext. A reconnecting run walks this window once per attempt.
+    listener = None
+    vv_dir = None
+    vv_path = None
+    viewer = None
     tcp = None
     try:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        local_port = listener.getsockname()[1]
+
+        vv_dir = tempfile.mkdtemp(prefix="pve-console-")
+        vv_path = os.path.join(vv_dir, "console.vv")
+        with open(vv_path, "w") as fh:
+            fh.write("[virt-viewer]\ntype=vnc\nhost=127.0.0.1\n"
+                     f"port={local_port}\npassword={vnc['ticket']}\n"
+                     f"title=VNC: VM {args.vmid}\ndelete-this-file=1\n")
+
+        wrapper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "cv4pve_tigervnc_wrapper.py")
+        env = dict(os.environ)
+        if args.viewer:
+            env["CV4PVE_TIGERVNC_VIEWER"] = args.viewer
+        viewer = subprocess.Popen([sys.executable, wrapper, vv_path], env=env)
         # A viewer that exits without connecting must not hang the launcher:
         # poll it while waiting for the bridge connection. A connection that
         # aborts before accept (ECONNABORTED) is transient; keep waiting.
@@ -320,21 +379,60 @@ def bridge_and_launch(vnc, api_ticket, args):
         listener.settimeout(None)
         _disable_nagle(tcp)
         tcp.settimeout(None)
+        # The console exists from this instant: the viewer's connection is
+        # accepted and the bridge is carrying it. Everything before this line
+        # is setup whose duration says nothing about whether the console
+        # worked, so the session's own clock starts here.
+        established = time.monotonic()
         print(f"console: VM {args.vmid} on 127.0.0.1:{local_port}", file=sys.stderr)
 
         def ws_to_tcp():
             # Reassembly state: frag_op is None whenever no fragmented
             # message is in progress. The buffer alone cannot be the sentinel
             # because a legal first fragment may be empty.
+            #
+            # server_closed distinguishes why this pump stopped: its read side
+            # ending (a CLOSE frame, or the websocket reaching EOF) means PVE
+            # dropped the session and the console is worth re-minting.
+            #
+            # A viewer-initiated close also produces a goodbye from the server
+            # (the CLOSE frame tcp_to_ws sends, or the socket closing after it),
+            # so the read side cannot tell the two cases apart on its own, and
+            # it cannot rely on a race either. What makes it safe is causality:
+            # the only thing that can deliver a server goodbye before this pump
+            # has seen the viewer go is a message that is a *response* to
+            # something we sent, and we only send the goodbye-provoking CLOSE
+            # frame after viewer_gone is already set. A viewer FIN and a PVE
+            # goodbye are not on the same wire, so they cannot arrive in the
+            # other order by luck. The guards below therefore suppress the
+            # goodbye in exactly the case it was caused by, and nothing else.
             try:
                 frag_op = None
                 frag = bytearray()
                 while True:
-                    fin, opcode, payload = reader.frame()
+                    try:
+                        fin, opcode, payload = reader.frame()
+                    except (EOFError, OSError):
+                        if not viewer_gone.is_set():
+                            server_closed.set()
+                        raise
                     if opcode == _WS_OP_CLOSE:
+                        if not viewer_gone.is_set():
+                            server_closed.set()
                         break
                     if opcode == _WS_OP_PING:
-                        ws_send(payload, _WS_OP_PONG)
+                        try:
+                            ws_send(payload, _WS_OP_PONG)
+                        except (EOFError, OSError):
+                            # The write side of this pump is the socket to PVE,
+                            # so a failed PONG is PVE's end going away while the
+                            # viewer was still there. Left unrecorded it falls
+                            # into the handler below, which sets no flag, and the
+                            # launcher reads that as "the user closed the window"
+                            # and leaves a dead console on screen.
+                            if not viewer_gone.is_set():
+                                server_closed.set()
+                            raise
                         continue
                     if opcode == _WS_OP_PONG:
                         continue
@@ -368,9 +466,45 @@ def bridge_and_launch(vnc, api_ticket, args):
                 # viewer just sees a dead socket otherwise.
                 print(f"console: protocol error, ending session: {exc}",
                       file=sys.stderr)
+                # Recorded as a drop rather than left to look like a closed
+                # window. Whatever the server sent put our view of the frame
+                # stream out of step, so this bridge cannot carry the console
+                # any further, and the user certainly did not ask for it to
+                # stop. Reporting no reason at all would leave a dead window on
+                # screen with no reconnect, which is the outcome the whole
+                # discrimination exists to avoid.
+                if not viewer_gone.is_set():
+                    server_closed.set()
             except (EOFError, OSError):
                 pass
             finally:
+                # A viewer stuck in a modal fatal-error alert holds the main
+                # thread in viewer.wait() until someone dismisses a dialog
+                # about a session they never saw, which stops the next session
+                # from ever being minted. That happens when the bridge dies
+                # before the RFB handshake completes: the viewer takes the EOF
+                # as a fatal error and alerts rather than exiting. Terminating
+                # the wrapper releases the wait, and its own signal handler
+                # stops the viewer and removes the password file.
+                #
+                # Two conditions, each earning its place:
+                #   - a recorded drop, because an unrecorded pump exit is not a
+                #     case the launcher reconnects on, and a viewer the user
+                #     closed has to be left alone;
+                #   - reconnect enabled, because this exists to keep a loop
+                #     going. With --no-reconnect the launcher returns straight
+                #     after this wait and reports the viewer's own status, and
+                #     a signal sent here would replace that status on the
+                #     ordinary drop path, where the viewer exits by itself a
+                #     moment later.
+                #
+                # A viewer that already exited needs no check of its own:
+                # Popen.terminate polls first and signals nothing once the
+                # process is gone, which is what keeps the ordinary drop's
+                # status reportable.
+                if server_closed.is_set() and args.reconnect:
+                    with contextlib.suppress(OSError):
+                        viewer.terminate()
                 # The session is over from the server side; make sure the
                 # viewer sees it too instead of freezing on its last
                 # framebuffer.
@@ -379,15 +513,34 @@ def bridge_and_launch(vnc, api_ticket, args):
                 tcp.close()
 
         def tcp_to_ws():
+            # Why this pump stops is part of the drop-vs-close decision, so the
+            # exits are recorded separately rather than all as "the viewer left".
+            writing = False
             try:
                 while True:
                     data = tcp.recv(65536)
                     if not data:
+                        # The viewer closed its end: the user dismissed it.
                         break
+                    writing = True
                     ws_send(data)
+                    writing = False
             except OSError:
-                pass
+                if writing:
+                    # The write side of this pump is the websocket, so a failed
+                    # write means PVE's end went away while the viewer was still
+                    # sending. That is a drop, not a closed window; recording it
+                    # as viewer_gone here would suppress server_closed and leave
+                    # a dead console on screen with no reconnect.
+                    server_closed.set()
             finally:
+                # Record this before sending the CLOSE frame, so the goodbye
+                # that frame provokes is not read as PVE dropping the session.
+                # Set even when server_closed already is: the only readers of
+                # this flag suppress a set of server_closed, which is a no-op
+                # there, and one unconditional store is less to reason about
+                # than a guard no test can distinguish.
+                viewer_gone.set()
                 with contextlib.suppress(OSError):
                     ws_send(b"", _WS_OP_CLOSE)
 
@@ -401,44 +554,202 @@ def bridge_and_launch(vnc, api_ticket, args):
                  threading.Thread(target=tcp_to_ws, daemon=True)]
         for t in pumps:
             t.start()
-        return viewer.wait()
+        code = viewer.wait()
+        # Captured before teardown closes the websocket: closing it makes the
+        # pump's read side raise, which would otherwise look like the server
+        # hanging up on a session the user closed themselves. A server-side
+        # drop always sets the event before it can reach the viewer, so
+        # reading it here cannot miss one.
+        if code < 0:
+            # The process waited on is the wrapper, and a wrapper killed by a
+            # signal reports -N. Report the conventional 128+N instead: this
+            # value reaches sys.exit on the paths that hand a viewer's status
+            # back to the caller, and a negative one there is masked to a
+            # meaningless byte. Same convention the wrapper applies to the
+            # viewer it waits on.
+            code = 128 - code
+        # A dropped session ends at the instant the drop was observed, not when
+        # the viewer finishes exiting after being stopped: that delay is
+        # teardown, and counting it would let a session just under the reset
+        # floor earn a reset on the strength of how long TigerVNC took to die.
+        ended_at = (server_closed.at if server_closed.at is not None
+                    else time.monotonic())
+        return code, server_closed.is_set(), ended_at - established
     except BaseException:
-        # The viewer is already running; any failure between launch and
-        # steady state must not orphan it with the bridge still live.
-        with contextlib.suppress(OSError):
-            viewer.terminate()
+        # The viewer may already be running; any failure between launch and
+        # steady state must not orphan it with the bridge still live. The None
+        # check keeps a failed Popen from being replaced by an AttributeError.
+        if viewer is not None:
+            with contextlib.suppress(OSError):
+                viewer.terminate()
         raise
     finally:
         # Teardown on every path: close the local socket first so the viewer
         # cannot be left painting a dead session, then the websocket.
         # shutdown before close so a pump parked in recv is reliably woken.
-        # Signals are ignored from here so a repeat TERM/Ctrl-C cannot abort
-        # the cleanup tail (the .vv unlink) once this store lands; the few
-        # bytecodes before it remain a documented window.
+        # Signals are ignored only for the duration of this tail, so a repeat
+        # TERM/Ctrl-C cannot abort the cleanup (the .vv unlink) once this store
+        # lands. Clearing it again on the way out is what makes that window
+        # per-session: a reconnecting launcher that left it set would ignore
+        # every signal for the rest of its life, leaving no way to stop it
+        # except an uncatchable SIGKILL.
         _SHUTDOWN_STATE["tearing_down"] = True
-        if tcp is not None:
+        try:
+            if tcp is not None:
+                with contextlib.suppress(OSError):
+                    tcp.shutdown(socket.SHUT_RDWR)
+            if listener is not None:
+                with contextlib.suppress(OSError):
+                    listener.close()
             with contextlib.suppress(OSError):
-                tcp.shutdown(socket.SHUT_RDWR)
-        with contextlib.suppress(OSError):
-            listener.close()
-        with contextlib.suppress(OSError):
-            sock.shutdown(socket.SHUT_RDWR)
-        with contextlib.suppress(OSError):
-            sock.close()
-        with contextlib.suppress(OSError):
-            os.unlink(vv_path)
-        with contextlib.suppress(OSError):
-            os.rmdir(vv_dir)
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+            # Guarded rather than bare: unlink(None) raises TypeError, which
+            # suppress(OSError) would not catch, and these stay None when the
+            # failure happened before they were allocated.
+            if vv_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(vv_path)
+            if vv_dir is not None:
+                with contextlib.suppress(OSError):
+                    os.rmdir(vv_dir)
+        finally:
+            _SHUTDOWN_STATE["tearing_down"] = False
 
 
-_SHUTDOWN_STATE = {"tearing_down": False}
+# tearing_down is armed only for the duration of one session's teardown tail
+# and cleared again, so it marks a cleanup window rather than a session having
+# ended. signalled is set by the signal handler on every path, including a
+# signal that arrives inside that window and is deliberately not raised, which
+# is what the reconnect decision consults.
+_SHUTDOWN_STATE = {"tearing_down": False, "signalled": False, "signum": None}
+
+
+def session_loop(args):
+    """Run console sessions until the user closes the window or retries run out.
+
+    PVE mints a fresh ticket and port for every vncproxy call, so a reconnect
+    cannot reuse the first session's credentials: each attempt re-mints over
+    ssh, re-bridges, and launches a fresh viewer. The viewer's own reconnect
+    is turned off (see the wrapper) because it re-dials the previous session's
+    local port, which is a bridge that has already been torn down.
+
+    Only a server-side drop is retried. A viewer that exits with the websocket
+    still open is the user closing the window, and re-launching a console they
+    dismissed would be the wrong kind of helpful. --no-reconnect asks for zero
+    retries, which is the same loop running once.
+    """
+    args.validate_cert = not args.insecure
+    max_reconnects = _RECONNECT_MAX if args.reconnect else 0
+    attempts = 0
+    drops = 0
+    failed = 0
+    while True:
+        failure = None
+        established = None
+        try:
+            vnc, api_ticket = mint(args.host, args.node, args.vmid)
+            code, ended_by_server, established = bridge_and_launch(
+                vnc, api_ticket, args)
+        except (RuntimeError, OSError) as exc:
+            # A reconnect can fail at the mint or the bridge, usually because
+            # the same hiccup that dropped the session has not settled yet.
+            # That is the failure this loop exists to ride out, so it costs an
+            # attempt instead of ending the run. The first attempt never
+            # retries: a switched-off VM has to answer the plain one-line
+            # error: contract immediately, exactly as it did before reconnects
+            # existed, and a bad --vmid or --host must not be retried at all.
+            # A spent budget is not re-raised here either: it is reported by
+            # the give-up below, which is the status the README promises for
+            # exhaustion and the one that distinguishes it from a setup failure
+            # nobody ever got a console out of.
+            if not attempts:
+                raise
+            # Flattened: this tool's failure contract is one line per error,
+            # and a PVE task message can carry newlines.
+            failure = " ".join(str(exc).split())
+            failed += 1
+            code, ended_by_server = 0, True
+        if _SHUTDOWN_STATE["signalled"]:
+            # A signal arrived; the user asked for this to end. Report the
+            # conventional 128+N, the status the handler itself raises outside
+            # the teardown window, rather than the viewer's own code: a signal
+            # that lands inside that window used to come back as whatever the
+            # viewer reported, so one Ctrl-C could exit 0, 130, or 143
+            # depending on timing. Checked before the viewer-close return for
+            # the same reason: a stop that arrives while the window is closing
+            # is still a stop, and the same keystroke must not sometimes report
+            # success.
+            return 128 + _SHUTDOWN_STATE["signum"]
+        if not ended_by_server:
+            return code
+        if failure is None:
+            drops += 1
+        # PVE ends an idle console on a timer of roughly fifteen minutes, so a
+        # budget that counted every drop over the life of the process would be
+        # spent on ordinary idle timeouts and then refuse to reconnect the
+        # first time the session really needed it. Only a run of quick
+        # failures is a loop worth stopping.
+        #
+        # Only a session that actually got established can prove the loop is
+        # healthy, and only the time it spent established counts: a failed
+        # reconnect never put a window on screen, and a slow mint or websocket
+        # handshake on a session that then dropped is setup, not console time.
+        # Counting either would let the budget refill itself on every attempt
+        # and the loop would never stop.
+        #
+        # This runs before the exhaustion check below, not after it: a budget
+        # that a working session has just earned is no longer spent, so the
+        # fifth reconnect that came back for a minute and then dropped gets
+        # another try rather than being read as the sixth failure in a row.
+        if established is not None and established >= _RECONNECT_RESET_S:
+            attempts = drops = failed = 0
+        if attempts >= max_reconnects:
+            if max_reconnects:
+                # Report the two shapes separately rather than inferring one
+                # from the last attempt's failure: a run can drop some sessions
+                # and fail to open others, and the counts are what tell the
+                # operator which is happening. They are zeroed with the budget,
+                # so this describes the run of failures that stopped the loop.
+                shapes = []
+                if drops:
+                    shapes.append(f"dropped the session {drops} "
+                                  f"time{'' if drops == 1 else 's'}")
+                if failed:
+                    shapes.append(f"failed to reconnect {failed} "
+                                  f"time{'' if failed == 1 else 's'}")
+                sys.stderr.write(f"console: VM {args.vmid} "
+                                 f"{' and '.join(shapes)}, giving up\n")
+                # Not the viewer's code: a run that exhausted its retries did
+                # not end because anyone closed the window, and callers of this
+                # launcher read its status. --no-reconnect takes the branch
+                # below instead and keeps reporting the viewer's code, which is
+                # the contract it had before retries existed.
+                return 1
+            return code
+        attempts += 1
+        why = ("dropped the session, reconnecting" if failure is None
+               else f"reconnect failed: {failure}; retrying")
+        sys.stderr.write(f"console: VM {args.vmid} {why} "
+                         f"({attempts}/{max_reconnects})\n")
+        # A dropped bridge is usually a host task that will finish shortly; a
+        # short pause beats a tight ssh loop when the VM is simply gone.
+        time.sleep(_RECONNECT_DELAY_S)
 
 
 def _on_signal(signum, _frame):
-    # A second signal while the teardown finally runs must not abandon the
-    # remaining cleanup (the .vv unlink); ignore it instead.
+    # Recorded first, on every path: a stop request that arrives while the
+    # teardown tail is running is not raised (that would abandon the .vv
+    # unlink), but the reconnect decision has to honour it, or the launcher
+    # answers a user's Ctrl-C by opening another console.
+    _SHUTDOWN_STATE["signalled"] = True
+    _SHUTDOWN_STATE["signum"] = signum
     if _SHUTDOWN_STATE["tearing_down"]:
         return
+    # Raised after the flag is set: the reconnect decision needs to know a
+    # stop was requested, and tearing_down cannot serve that purpose because
+    # every session's own teardown finally arms it.
     raise SystemExit(128 + signum)
 
 
@@ -468,6 +779,10 @@ def main(argv=None):
                     help="skip TLS certificate validation for self-signed PVE "
                          "hosts; the root session cookie then rides an "
                          "unvalidated connection")
+    ap.add_argument("--no-reconnect", dest="reconnect",
+                    action="store_false", default=True,
+                    help="exit when PVE drops the session instead of "
+                         "re-minting a ticket and reopening the console")
     args = ap.parse_args(argv)
 
     for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
@@ -477,9 +792,7 @@ def main(argv=None):
             signal.signal(sig, _on_signal)
 
     try:
-        vnc, api_ticket = mint(args.host, args.node, args.vmid)
-        args.validate_cert = not args.insecure
-        return bridge_and_launch(vnc, api_ticket, args)
+        return session_loop(args)
     except (RuntimeError, OSError) as exc:
         # Minting, connection, and setup failures are one-line diagnostics,
         # not tracebacks.
