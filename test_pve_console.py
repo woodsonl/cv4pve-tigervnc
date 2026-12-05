@@ -417,30 +417,51 @@ class BridgeSetupTests(unittest.TestCase):
         # only; no_claim=that monotonic is strictly monotonic under a mock
         clock = [0.0]
         tcp = mock.Mock()
+        shutdown_seen = threading.Event()
+        release = threading.Event()
 
         def accept():
             # Everything before the viewer connects: mint, handshake, dial-in.
             clock[0] += 500.0
             return tcp, ("127.0.0.1", 1)
 
-        def wait():
-            # The console then carried the viewer for five seconds.
+        def frame():
+            # The console carried the viewer for five seconds, then PVE drops.
             clock[0] += 5.0
-            return 0
+            raise EOFError
 
+        def recv(n):
+            # Park the viewer-side pump so the drop is recorded by the
+            # server-side pump, which is the path under test.
+            release.wait(10.0)
+            raise OSError("released")
+
+        def wait():
+            self.assertTrue(shutdown_seen.wait(5.0),
+                            "the drop was never recorded")
+            # A viewer that takes this long to exit after being stopped must
+            # not have that time counted as console time.
+            clock[0] += 500.0
+            return 143
+
+        tcp.shutdown.side_effect = lambda *a: shutdown_seen.set()
         reader = mock.Mock()
-        reader.frame.side_effect = EOFError
+        reader.frame.side_effect = frame
         viewer = mock.Mock()
         viewer.poll.return_value = None
         viewer.wait.side_effect = wait
         sink = []
-        with mock.patch.object(pc.time, "monotonic",
-                               side_effect=lambda: clock[0]):
-            self._run_bridge(tcp, accept, reader, viewer=viewer, sink=sink)
+        try:
+            with mock.patch.object(pc.time, "monotonic",
+                                   side_effect=lambda: clock[0]):
+                self._run_bridge(tcp, accept, reader, viewer=viewer,
+                                 sink=sink, recv=recv)
+        finally:
+            release.set()
         _, _, seconds = sink[0]
         self.assertEqual(seconds, 5.0,
-                         "session time counted setup: the clock must start "
-                         "after the viewer's connection is accepted")
+                         "session time must run from the accepted connection "
+                         "to the observed drop, not through the viewer's exit")
 
     def test_a_viewer_side_read_error_is_not_a_server_drop(self):
         # Value: protects=a viewer killed or force-quit (a reset socket) from
@@ -1783,6 +1804,26 @@ class SessionLoopTests(unittest.TestCase):
                 mock.patch.object(pc.time, "sleep"):
             rc = pc.session_loop(self._args())
         self.assertEqual(rc, 128 + signal.SIGINT)
+
+    def test_a_signal_beats_a_viewer_that_ended_the_session(self):
+        # Value: protects=one keystroke from reporting success just because the
+        # viewer closed while the signal was being handled; fails_when=the
+        # viewer-close return is checked before the signalled one, so a Ctrl-C
+        # that arrives alongside a window close returns the viewer's 0;
+        # why_new=the signalled branch moved above that return in this change;
+        # seam=the bridge stub reports the viewer ended the session and the
+        # state records SIGTERM; no_claim=how often the two coincide
+        pc._SHUTDOWN_STATE["signalled"] = True
+        pc._SHUTDOWN_STATE["signum"] = signal.SIGTERM
+        with mock.patch.object(pc, "mint",
+                               return_value=({"port": "5900", "ticket": "T"},
+                                             "c")), \
+                mock.patch.object(pc, "bridge_and_launch",
+                                  return_value=(0, False, 1.0)), \
+                mock.patch.object(pc.time, "sleep"):
+            rc = pc.session_loop(self._args())
+        self.assertEqual(rc, 128 + signal.SIGTERM,
+                         "a recorded signal must win over the viewer's exit")
 
     def test_a_multiline_reconnect_failure_stays_on_one_line(self):
         # Value: protects=the one-line-per-error contract when a PVE task

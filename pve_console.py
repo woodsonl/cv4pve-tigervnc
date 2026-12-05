@@ -283,6 +283,25 @@ _RECONNECT_DELAY_S = 2.0
 _RECONNECT_RESET_S = 60.0
 
 
+class _DropSignal(threading.Event):
+    """An Event that remembers the instant it was first set.
+
+    A dropped session's measured length has to stop when the drop was observed,
+    not when the viewer finally exits: the viewer is stopped after a drop, and a
+    slow exit there would count as console time and could push a session just
+    under the reset floor over it.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.at = None
+
+    def set(self):
+        if self.at is None:
+            self.at = time.monotonic()
+        super().set()
+
+
 def bridge_and_launch(vnc, api_ticket, args):
     """Bridge one PVE websocket to a local VNC listener and run the viewer.
 
@@ -303,7 +322,7 @@ def bridge_and_launch(vnc, api_ticket, args):
     reader = WsReader(sock, pending)
     # Set before the server-side pump ends its read loop for a reason that was
     # not our doing; see ws_to_tcp.
-    server_closed = threading.Event()
+    server_closed = _DropSignal()
     # Set when the viewer's side of the bridge goes away first, because the
     # CLOSE frame we then send makes the server say goodbye too, and that
     # goodbye must not be mistaken for a drop the launcher should retry.
@@ -549,7 +568,13 @@ def bridge_and_launch(vnc, api_ticket, args):
             # meaningless byte. Same convention the wrapper applies to the
             # viewer it waits on.
             code = 128 - code
-        return code, server_closed.is_set(), time.monotonic() - established
+        # A dropped session ends at the instant the drop was observed, not when
+        # the viewer finishes exiting after being stopped: that delay is
+        # teardown, and counting it would let a session just under the reset
+        # floor earn a reset on the strength of how long TigerVNC took to die.
+        ended_at = (server_closed.at if server_closed.at is not None
+                    else time.monotonic())
+        return code, server_closed.is_set(), ended_at - established
     except BaseException:
         # The viewer may already be running; any failure between launch and
         # steady state must not orphan it with the bridge still live. The None
@@ -646,16 +671,19 @@ def session_loop(args):
             failure = " ".join(str(exc).split())
             failed += 1
             code, ended_by_server = 0, True
-        if not ended_by_server:
-            return code
         if _SHUTDOWN_STATE["signalled"]:
             # A signal arrived; the user asked for this to end. Report the
             # conventional 128+N, the status the handler itself raises outside
             # the teardown window, rather than the viewer's own code: a signal
             # that lands inside that window used to come back as whatever the
             # viewer reported, so one Ctrl-C could exit 0, 130, or 143
-            # depending on timing.
+            # depending on timing. Checked before the viewer-close return for
+            # the same reason: a stop that arrives while the window is closing
+            # is still a stop, and the same keystroke must not sometimes report
+            # success.
             return 128 + _SHUTDOWN_STATE["signum"]
+        if not ended_by_server:
+            return code
         if failure is None:
             drops += 1
         # PVE ends an idle console on a timer of roughly fifteen minutes, so a
