@@ -598,7 +598,7 @@ def bridge_and_launch(vnc, api_ticket, args):
 # ended. signalled is set by the signal handler on every path, including a
 # signal that arrives inside that window and is deliberately not raised, which
 # is what the reconnect decision consults.
-_SHUTDOWN_STATE = {"tearing_down": False, "signalled": False}
+_SHUTDOWN_STATE = {"tearing_down": False, "signalled": False, "signum": None}
 
 
 def session_loop(args):
@@ -618,6 +618,8 @@ def session_loop(args):
     args.validate_cert = not args.insecure
     max_reconnects = _RECONNECT_MAX if args.reconnect else 0
     attempts = 0
+    drops = 0
+    failed = 0
     while True:
         failure = None
         established = None
@@ -642,12 +644,20 @@ def session_loop(args):
             # Flattened: this tool's failure contract is one line per error,
             # and a PVE task message can carry newlines.
             failure = " ".join(str(exc).split())
+            failed += 1
             code, ended_by_server = 0, True
         if not ended_by_server:
             return code
         if _SHUTDOWN_STATE["signalled"]:
-            # A signal arrived; the user asked for this to end.
-            return code
+            # A signal arrived; the user asked for this to end. Report the
+            # conventional 128+N, the status the handler itself raises outside
+            # the teardown window, rather than the viewer's own code: a signal
+            # that lands inside that window used to come back as whatever the
+            # viewer reported, so one Ctrl-C could exit 0, 130, or 143
+            # depending on timing.
+            return 128 + _SHUTDOWN_STATE["signum"]
+        if failure is None:
+            drops += 1
         # PVE ends an idle console on a timer of roughly fifteen minutes, so a
         # budget that counted every drop over the life of the process would be
         # spent on ordinary idle timeouts and then refuse to reconnect the
@@ -666,17 +676,23 @@ def session_loop(args):
         # fifth reconnect that came back for a minute and then dropped gets
         # another try rather than being read as the sixth failure in a row.
         if established is not None and established >= _RECONNECT_RESET_S:
-            attempts = 0
+            attempts = drops = failed = 0
         if attempts >= max_reconnects:
             if max_reconnects:
-                # Two shapes of exhaustion: sessions kept opening and getting
-                # dropped, or reconnect attempts never got a console open at
-                # all. They count different things, so they say which one.
-                spent = (f"dropped the session {max_reconnects + 1} times"
-                         if failure is None else
-                         f"failed to reconnect {max_reconnects} times")
-                sys.stderr.write(f"console: VM {args.vmid} {spent}, "
-                                 "giving up\n")
+                # Report the two shapes separately rather than inferring one
+                # from the last attempt's failure: a run can drop some sessions
+                # and fail to open others, and the counts are what tell the
+                # operator which is happening. They are zeroed with the budget,
+                # so this describes the run of failures that stopped the loop.
+                shapes = []
+                if drops:
+                    shapes.append(f"dropped the session {drops} "
+                                  f"time{'' if drops == 1 else 's'}")
+                if failed:
+                    shapes.append(f"failed to reconnect {failed} "
+                                  f"time{'' if failed == 1 else 's'}")
+                sys.stderr.write(f"console: VM {args.vmid} "
+                                 f"{' and '.join(shapes)}, giving up\n")
                 # Not the viewer's code: a run that exhausted its retries did
                 # not end because anyone closed the window, and callers of this
                 # launcher read its status. --no-reconnect takes the branch
@@ -700,6 +716,7 @@ def _on_signal(signum, _frame):
     # unlink), but the reconnect decision has to honour it, or the launcher
     # answers a user's Ctrl-C by opening another console.
     _SHUTDOWN_STATE["signalled"] = True
+    _SHUTDOWN_STATE["signum"] = signum
     if _SHUTDOWN_STATE["tearing_down"]:
         return
     # Raised after the flag is set: the reconnect decision needs to know a

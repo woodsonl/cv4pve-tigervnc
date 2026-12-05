@@ -163,7 +163,8 @@ mint, a new websocket, a new local listener, a new viewer window.
 It retries five times, two seconds apart, then gives up with status 1, whether
 the sessions kept dropping or the reconnect attempts never got a console open at
 all. A run that exhausted its retries did not end because anyone closed the
-window, so it does not report the viewer's status.
+window, so it does not report the viewer's status, and the line it prints on the
+way out says whether sessions kept dropping or reconnects never opened one.
 
 That budget counts consecutive failures rather than lifetime ones. A session
 that held a working console for a minute or more earns a fresh allowance,
@@ -177,6 +178,18 @@ still stops. An earned allowance is applied before the budget is read as spent,
 so a reconnect that came back and worked for a minute gets another try instead
 of being counted as one failure too many.
 
+A console that keeps working therefore never gives up, which is the point: the
+budget ends a run of quick failures, not a long afternoon. A host that drops the
+session every minute reconnects every minute for as long as it keeps doing so,
+one mint per minute.
+
+A silently dead connection is not noticed. A reconnect is triggered by the
+websocket closing, so a connection that stops passing traffic without closing
+(a host rebooted behind a VPN, a laptop that slept) leaves the viewer on its last
+frame while the launcher waits for an end that never arrives. The bridge sets no
+keepalive and no read deadline, and VNC sends nothing while the desktop is idle,
+so a timeout could not tell an idle console from a dead one.
+
 A reconnect that fails outright (an ssh blip, a pveproxy that has not settled)
 costs an attempt and is retried. The very first attempt is never retried, so a
 switched-off VM or a mistyped `--vmid` answers the ordinary one-line `error:`
@@ -189,12 +202,13 @@ listener, and that bridge is gone by the time the prompt appears. The wrapper
 therefore passes `-ReconnectOnError=0`, so the viewer exits when the session
 ends instead of offering a reconnect that cannot succeed.
 
-A session PVE ends before the VNC handshake finishes is the one case where the
-launcher has to close the viewer itself. TigerVNC reports that as a fatal error
-and raises an alert dialog rather than exiting, and the launcher would wait on
-the dialog instead of starting the next session, so a recorded drop stops the
-viewer process. A reconnect that depends on someone noticing a dialog is not a
-reconnect. The viewer still logs the error before it goes.
+Every recorded drop stops the viewer process, but only a drop before the VNC
+handshake finishes needs it. On an ordinary drop the viewer has already exited
+by the time the launcher looks, so the stop is a no-op. Before the handshake,
+TigerVNC reports the closed bridge as a fatal error and raises an alert dialog
+instead of exiting, and the launcher would wait on that dialog instead of
+starting the next session. A reconnect that depends on someone noticing a dialog
+is not a reconnect. The viewer still logs the error before it goes.
 
 Closing the window yourself is not retried. The launcher tells the two apart by
 which side of the bridge stopped first: if the viewer's TCP connection ends
