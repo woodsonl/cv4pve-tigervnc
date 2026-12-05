@@ -286,9 +286,17 @@ _RECONNECT_RESET_S = 60.0
 def bridge_and_launch(vnc, api_ticket, args):
     """Bridge one PVE websocket to a local VNC listener and run the viewer.
 
-    Returns (viewer_exit_code, ended_by_server). ended_by_server is True when
-    the PVE side closed the websocket before the viewer exited, which is the
-    signal the caller needs to tell a dropped session from a closed window.
+    Returns (viewer_exit_code, ended_by_server, seconds). ended_by_server is
+    True when the PVE side closed the websocket before the viewer exited, which
+    is the signal the caller needs to tell a dropped session from a closed
+    window. seconds is how long the established bridge carried the console,
+    measured from the moment the viewer's connection was accepted and both
+    pumps started. Ticket minting, the websocket handshake, and the wait for
+    the viewer to dial in are setup, not session time, and are deliberately
+    outside that measurement: a caller deciding whether this was a working
+    console must not be able to reach its threshold by being slow. Reaching
+    the return at all means the bridge was established; every earlier failure
+    raises instead.
     """
     sock, pending = ws_connect(args.host, args.port, args.node, args.vmid,
                                vnc, api_ticket, args.validate_cert)
@@ -352,6 +360,11 @@ def bridge_and_launch(vnc, api_ticket, args):
         listener.settimeout(None)
         _disable_nagle(tcp)
         tcp.settimeout(None)
+        # The console exists from this instant: the viewer's connection is
+        # accepted and the bridge is carrying it. Everything before this line
+        # is setup whose duration says nothing about whether the console
+        # worked, so the session's own clock starts here.
+        established = time.monotonic()
         print(f"console: VM {args.vmid} on 127.0.0.1:{local_port}", file=sys.stderr)
 
         def ws_to_tcp():
@@ -446,6 +459,33 @@ def bridge_and_launch(vnc, api_ticket, args):
             except (EOFError, OSError):
                 pass
             finally:
+                # A viewer stuck in a modal fatal-error alert holds the main
+                # thread in viewer.wait() until someone dismisses a dialog
+                # about a session they never saw, which stops the next session
+                # from ever being minted. That happens when the bridge dies
+                # before the RFB handshake completes: the viewer takes the EOF
+                # as a fatal error and alerts rather than exiting. Terminating
+                # the wrapper releases the wait, and its own signal handler
+                # stops the viewer and removes the password file.
+                #
+                # Two conditions, each earning its place:
+                #   - a recorded drop, because an unrecorded pump exit is not a
+                #     case the launcher reconnects on, and a viewer the user
+                #     closed has to be left alone;
+                #   - reconnect enabled, because this exists to keep a loop
+                #     going. With --no-reconnect the launcher returns straight
+                #     after this wait and reports the viewer's own status, and
+                #     a signal sent here would replace that status on the
+                #     ordinary drop path, where the viewer exits by itself a
+                #     moment later.
+                #
+                # A viewer that already exited needs no check of its own:
+                # Popen.terminate polls first and signals nothing once the
+                # process is gone, which is what keeps the ordinary drop's
+                # status reportable.
+                if server_closed.is_set() and args.reconnect:
+                    with contextlib.suppress(OSError):
+                        viewer.terminate()
                 # The session is over from the server side; make sure the
                 # viewer sees it too instead of freezing on its last
                 # framebuffer.
@@ -501,7 +541,15 @@ def bridge_and_launch(vnc, api_ticket, args):
         # hanging up on a session the user closed themselves. A server-side
         # drop always sets the event before it can reach the viewer, so
         # reading it here cannot miss one.
-        return code, server_closed.is_set()
+        if code < 0:
+            # The process waited on is the wrapper, and a wrapper killed by a
+            # signal reports -N. Report the conventional 128+N instead: this
+            # value reaches sys.exit on the paths that hand a viewer's status
+            # back to the caller, and a negative one there is masked to a
+            # meaningless byte. Same convention the wrapper applies to the
+            # viewer it waits on.
+            code = 128 - code
+        return code, server_closed.is_set(), time.monotonic() - established
     except BaseException:
         # The viewer may already be running; any failure between launch and
         # steady state must not orphan it with the bridge still live. The None
@@ -571,11 +619,12 @@ def session_loop(args):
     max_reconnects = _RECONNECT_MAX if args.reconnect else 0
     attempts = 0
     while True:
-        started = time.monotonic()
         failure = None
+        established = None
         try:
             vnc, api_ticket = mint(args.host, args.node, args.vmid)
-            code, ended_by_server = bridge_and_launch(vnc, api_ticket, args)
+            code, ended_by_server, established = bridge_and_launch(
+                vnc, api_ticket, args)
         except (RuntimeError, OSError) as exc:
             # A reconnect can fail at the mint or the bridge, usually because
             # the same hiccup that dropped the session has not settled yet.
@@ -584,7 +633,11 @@ def session_loop(args):
             # retries: a switched-off VM has to answer the plain one-line
             # error: contract immediately, exactly as it did before reconnects
             # existed, and a bad --vmid or --host must not be retried at all.
-            if not attempts or attempts >= max_reconnects:
+            # A spent budget is not re-raised here either: it is reported by
+            # the give-up below, which is the status the README promises for
+            # exhaustion and the one that distinguishes it from a setup failure
+            # nobody ever got a console out of.
+            if not attempts:
                 raise
             # Flattened: this tool's failure contract is one line per error,
             # and a PVE task message can carry newlines.
@@ -595,18 +648,6 @@ def session_loop(args):
         if _SHUTDOWN_STATE["signalled"]:
             # A signal arrived; the user asked for this to end.
             return code
-        if attempts >= max_reconnects:
-            if max_reconnects:
-                sys.stderr.write(
-                    f"console: VM {args.vmid} dropped the session "
-                    f"{max_reconnects + 1} times, giving up\n")
-                # Not the viewer's code: a run that exhausted its retries did
-                # not end because anyone closed the window, and callers of this
-                # launcher read its status. --no-reconnect takes the branch
-                # below instead and keeps reporting the viewer's code, which is
-                # the contract it had before retries existed.
-                return 1
-            return code
         # PVE ends an idle console on a timer of roughly fifteen minutes, so a
         # budget that counted every drop over the life of the process would be
         # spent on ordinary idle timeouts and then refuse to reconnect the
@@ -614,12 +655,35 @@ def session_loop(args):
         # failures is a loop worth stopping.
         #
         # Only a session that actually got established can prove the loop is
-        # healthy. A failed reconnect's own duration says nothing about the
-        # console: an ssh timeout or a slow mint burns the reset window without
-        # ever putting a window on screen, so measuring it would let the budget
-        # refill itself on every attempt and the loop would never stop.
-        if failure is None and time.monotonic() - started >= _RECONNECT_RESET_S:
+        # healthy, and only the time it spent established counts: a failed
+        # reconnect never put a window on screen, and a slow mint or websocket
+        # handshake on a session that then dropped is setup, not console time.
+        # Counting either would let the budget refill itself on every attempt
+        # and the loop would never stop.
+        #
+        # This runs before the exhaustion check below, not after it: a budget
+        # that a working session has just earned is no longer spent, so the
+        # fifth reconnect that came back for a minute and then dropped gets
+        # another try rather than being read as the sixth failure in a row.
+        if established is not None and established >= _RECONNECT_RESET_S:
             attempts = 0
+        if attempts >= max_reconnects:
+            if max_reconnects:
+                # Two shapes of exhaustion: sessions kept opening and getting
+                # dropped, or reconnect attempts never got a console open at
+                # all. They count different things, so they say which one.
+                spent = (f"dropped the session {max_reconnects + 1} times"
+                         if failure is None else
+                         f"failed to reconnect {max_reconnects} times")
+                sys.stderr.write(f"console: VM {args.vmid} {spent}, "
+                                 "giving up\n")
+                # Not the viewer's code: a run that exhausted its retries did
+                # not end because anyone closed the window, and callers of this
+                # launcher read its status. --no-reconnect takes the branch
+                # below instead and keeps reporting the viewer's code, which is
+                # the contract it had before retries existed.
+                return 1
+            return code
         attempts += 1
         why = ("dropped the session, reconnecting" if failure is None
                else f"reconnect failed: {failure}; retrying")

@@ -160,24 +160,41 @@ that happens, `pve_console.py` notices that the websocket closed while the
 viewer was still connected, and starts a fresh session: a new `pvesh vncproxy`
 mint, a new websocket, a new local listener, a new viewer window.
 
-It retries five times, two seconds apart, then gives up with status 1, since a
-run that exhausted its retries did not end because anyone closed the window.
-That budget counts consecutive failures, not lifetime ones: a session that ran
-for a minute or more resets it, because otherwise a console you left open would
-spend its whole allowance on PVE's routine idle timeouts and then refuse to
-reconnect the first time it genuinely needed to. A VM that is really gone fails
+It retries five times, two seconds apart, then gives up with status 1, whether
+the sessions kept dropping or the reconnect attempts never got a console open at
+all. A run that exhausted its retries did not end because anyone closed the
+window, so it does not report the viewer's status.
+
+That budget counts consecutive failures rather than lifetime ones. A session
+that held a working console for a minute or more earns a fresh allowance,
+because otherwise a console you left open would spend the whole budget on PVE's
+routine idle timeouts and then refuse to reconnect the first time it genuinely
+needed to. The minute is measured from the moment the viewer's connection is
+accepted, not from the moment the launcher starts minting a ticket, so a slow
+pveproxy cannot refill the budget by being slow. A VM that is really gone fails
 at the mint in well under a second, so its attempts never reset and the loop
-still stops. A reconnect that fails outright (an ssh blip, a pveproxy that has
-not settled) costs an attempt and is retried; the very first attempt is never
-retried, so a switched-off VM or a mistyped `--vmid` answers the ordinary
-one-line `error:` path immediately. `--no-reconnect` keeps the older contract and
-reports the viewer's own status.
+still stops. An earned allowance is applied before the budget is read as spent,
+so a reconnect that came back and worked for a minute gets another try instead
+of being counted as one failure too many.
+
+A reconnect that fails outright (an ssh blip, a pveproxy that has not settled)
+costs an attempt and is retried. The very first attempt is never retried, so a
+switched-off VM or a mistyped `--vmid` answers the ordinary one-line `error:`
+path and exits 2. `--no-reconnect` keeps the older contract and reports the
+viewer's own status.
 
 The launcher owns retries rather than TigerVNC because the viewer's own
 reconnect re-dials the address it was given, which is the launcher's local
 listener, and that bridge is gone by the time the prompt appears. The wrapper
 therefore passes `-ReconnectOnError=0`, so the viewer exits when the session
 ends instead of offering a reconnect that cannot succeed.
+
+A session PVE ends before the VNC handshake finishes is the one case where the
+launcher has to close the viewer itself. TigerVNC reports that as a fatal error
+and raises an alert dialog rather than exiting, and the launcher would wait on
+the dialog instead of starting the next session, so a recorded drop stops the
+viewer process. A reconnect that depends on someone noticing a dialog is not a
+reconnect. The viewer still logs the error before it goes.
 
 Closing the window yourself is not retried. The launcher tells the two apart by
 which side of the bridge stopped first: if the viewer's TCP connection ends
