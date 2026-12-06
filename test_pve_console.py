@@ -885,11 +885,25 @@ class KeepaliveTests(unittest.TestCase):
         # A platform that refuses one knob (an older kernel, a socket type that
         # does not take it) must still get the rest, and a console must never
         # fail because a keepalive knob was rejected.
+        refused = (socket.IPPROTO_TCP, self._opt("TCP_KEEPINTVL", 0x101))
+        attempted = []
+
+        def record(level, opt, value):
+            attempted.append((level, opt, value))
+            if (level, opt) == refused:
+                raise OSError(errno.ENOPROTOOPT, "not here")
+
         sock = mock.Mock()
-        sock.setsockopt.side_effect = OSError(errno.ENOPROTOOPT, "not here")
-        pc._enable_keepalive(sock)
-        self.assertTrue(sock.setsockopt.called,
-                        "keepalive must still be attempted")
+        sock.setsockopt.side_effect = record
+        pc._enable_keepalive(sock)  # the refusal must not escape
+        self.assertIn((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1), attempted,
+                      "keepalive must still be switched on")
+        count = self._opt("TCP_KEEPCNT", 0x102)
+        if count is not None:
+            # The count knob comes after the interval knob in the helper, so a
+            # helper that returned on the refusal would never reach it.
+            self.assertIn((socket.IPPROTO_TCP, count, 3), attempted,
+                          "a refused option must not abort the later ones")
 
 
 class WsConnectTests(unittest.TestCase):
@@ -906,9 +920,13 @@ class WsConnectTests(unittest.TestCase):
             f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
         ).encode()
         raw.recv.side_effect = [response]
+        order = []
+        ctx.wrap_socket.side_effect = lambda *a, **k: (
+            order.append("wrap"), raw)[1]
         with mock.patch.object(pc.socket, "create_connection", return_value=raw), \
                 mock.patch.object(pc.ssl, "create_default_context", return_value=ctx), \
-                mock.patch.object(pc, "_enable_keepalive") as keepalive, \
+                mock.patch.object(pc, "_enable_keepalive",
+                                  side_effect=lambda sock: order.append("keepalive")) as keepalive, \
                 mock.patch.object(pc.os, "urandom", return_value=b"\x01" * 16):
             sock, rest = pc.ws_connect("h", 8006, "n", 1,
                                        {"port": "5900", "ticket": "T"},
@@ -921,6 +939,10 @@ class WsConnectTests(unittest.TestCase):
         # request goes out, so a peer that is already gone is found by probes
         # rather than by waiting for a FIN that never comes.
         keepalive.assert_called_once_with(raw)
+        # wrap_socket returns the same raw socket, so a call-argument check
+        # cannot tell the order; both calls are recorded on one timeline.
+        self.assertEqual(order, ["keepalive", "wrap"],
+                         "keepalive must be armed before the TLS wrap")
         # The option must be applied before any upgrade I/O happens.
         setsockopt_pos = raw.mock_calls.index(
             mock.call.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1))

@@ -185,15 +185,18 @@ one mint per minute.
 
 A connection that dies without closing is found by TCP keepalive. The launcher
 arms keepalive on the websocket with a 30-second idle time, a 10-second probe
-interval, and three unanswered probes, so a peer that has silently gone away (a
-host rebooted behind a VPN, a laptop that slept, a path that dropped state) is
-detected in about a minute and the reconnect starts. The probes are answered by
-the peer's kernel without the console sending anything, so an idle desktop is
-unaffected. A path that drops the probes looks the same as a dead peer, so that
-console reconnects rather than freezing; the probes are ordinary in-flow
-segments, which a stateful firewall passes. A read deadline could not do this
-job, because VNC sends nothing while the desktop is idle and a timeout could not
-tell a quiet session from a dead one.
+interval, and three unanswered probes, so an idle peer that has silently gone
+away (a host rebooted behind a VPN, a laptop that slept, a path that dropped
+state) is detected in about a minute and the reconnect starts. The probes are
+answered by the peer's kernel without the console sending anything, so an idle
+desktop is unaffected. A connection that dies with data still unacknowledged is
+found when the kernel stops retransmitting instead, which on Linux defaults to
+about fifteen minutes; the one-minute bound covers the idle case. A path that
+drops the probes looks the same as a dead peer, so that console reconnects
+rather than freezing; the probes are ordinary in-flow segments, which a
+stateful firewall passes. A read deadline could not do this job, because VNC
+sends nothing while the desktop is idle and a timeout could not tell a quiet
+session from a dead one.
 
 A reconnect that fails outright (an ssh blip, a pveproxy that has not settled)
 costs an attempt and is retried. The very first attempt is never retried, so a
