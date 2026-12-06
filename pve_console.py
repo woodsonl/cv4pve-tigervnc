@@ -66,6 +66,45 @@ def _disable_nagle(sock):
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
+# A console that is idle sends no VNC traffic in either direction, so a read
+# deadline cannot tell a quiet session from a dead one. TCP keepalive can: the
+# probes are answered by the peer's kernel without the console sending
+# anything, so an idle but healthy session is untouched, while a peer that has
+# silently gone away makes the next read fail and the reconnect loop starts.
+# The platform default idle time is two hours, which would leave the viewer
+# frozen far longer than anyone would wait.
+_KEEPALIVE_IDLE_S = 30
+_KEEPALIVE_INTERVAL_S = 10
+_KEEPALIVE_COUNT = 3
+
+
+def _enable_keepalive(sock):
+    """Tune TCP keepalive so a half-open console connection is found quickly.
+
+    Best effort by design: a platform that exposes only some of these knobs
+    still gets the rest, and an option the kernel refuses is not a reason to
+    fail a console that would otherwise work. The idle knob is named
+    differently on macOS/BSD and Linux, and CPython 3.9 does not export
+    Darwin's at all, so that one is spelled out by its value there.
+    """
+    idle = getattr(socket, "TCP_KEEPIDLE", None)        # Linux
+    if idle is None:
+        idle = getattr(socket, "TCP_KEEPALIVE", None)   # BSD, when exported
+    if idle is None and sys.platform == "darwin":
+        idle = 0x10                                     # Darwin TCP_KEEPALIVE
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for opt, value in ((idle, _KEEPALIVE_IDLE_S),
+                       (getattr(socket, "TCP_KEEPINTVL", None),
+                        _KEEPALIVE_INTERVAL_S),
+                       (getattr(socket, "TCP_KEEPCNT", None),
+                        _KEEPALIVE_COUNT)):
+        if opt is None:
+            continue
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+
+
 def ws_send_frame(sock, payload, opcode=_WS_OP_BINARY):
     """Send one client frame; client frames are always masked."""
     mask = os.urandom(4)
@@ -194,6 +233,7 @@ def mint(host, node, vmid):
 def ws_connect(host, port, node, vmid, vnc, api_ticket, validate_cert):
     raw = socket.create_connection((host, port), timeout=10)
     _disable_nagle(raw)
+    _enable_keepalive(raw)
     ctx = ssl.create_default_context()
     if validate_cert:
         ctx.verify_mode = ssl.CERT_REQUIRED

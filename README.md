@@ -183,12 +183,17 @@ budget ends a run of quick failures, not a long afternoon. A host that drops the
 session every minute reconnects every minute for as long as it keeps doing so,
 one mint per minute.
 
-A silently dead connection is not noticed. A reconnect is triggered by the
-websocket closing, so a connection that stops passing traffic without closing
-(a host rebooted behind a VPN, a laptop that slept) leaves the viewer on its last
-frame while the launcher waits for an end that never arrives. The bridge sets no
-keepalive and no read deadline, and VNC sends nothing while the desktop is idle,
-so a timeout could not tell an idle console from a dead one.
+A connection that dies without closing is found by TCP keepalive. The launcher
+arms keepalive on the websocket with a 30-second idle time, a 10-second probe
+interval, and three unanswered probes, so a peer that has silently gone away (a
+host rebooted behind a VPN, a laptop that slept, a path that dropped state) is
+detected in about a minute and the reconnect starts. The probes are answered by
+the peer's kernel without the console sending anything, so an idle desktop is
+unaffected. A path that drops the probes looks the same as a dead peer, so that
+console reconnects rather than freezing; the probes are ordinary in-flow
+segments, which a stateful firewall passes. A read deadline could not do this
+job, because VNC sends nothing while the desktop is idle and a timeout could not
+tell a quiet session from a dead one.
 
 A reconnect that fails outright (an ssh blip, a pveproxy that has not settled)
 costs an attempt and is retried. The very first attempt is never retried, so a
@@ -215,6 +220,17 @@ which side of the bridge stopped first: if the viewer's TCP connection ends
 before the websocket does, you dismissed the console and nothing is reopened.
 `SIGTERM`, `SIGINT`, and `SIGHUP` also stop the loop, so an interrupt is never
 answered with a new window.
+
+The local listener is not authenticated. It binds loopback only, so the peer is
+on this machine, and the console is still gated by PVE's one-time VNC ticket,
+which lives in a 0600 file inside a 0700 directory. A process owned by another
+user on a shared machine can still win the accept race in the moment between the
+listener opening and the viewer's dial-in, which leaves the real viewer
+unaccepted and the console unopened. Neither platform reports a TCP peer's
+credentials directly, and Linux's `SO_PEERCRED` works only for UNIX-domain
+sockets, so the launcher cannot tell the viewer from another local process. The
+window is short, the console content is not at risk, and the denial is only
+possible on a machine with other users.
 
 ## Errors
 
