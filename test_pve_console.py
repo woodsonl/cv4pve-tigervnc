@@ -15,6 +15,7 @@ import ssl
 import struct
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -837,8 +838,76 @@ class BridgeSetupTests(unittest.TestCase):
         viewer.terminate.assert_called_once_with()
 
 
+class KeepaliveTests(unittest.TestCase):
+    # Value: protects=the console connection from being left on its last frame
+    # when the peer vanishes without closing; fails_when=keepalive is never
+    # switched on, a knob is left at the platform default, or one refused
+    # option aborts the rest; why_new=the launcher used to have no way to
+    # notice a half-open websocket at all; seam=a real loopback TCP pair, so
+    # the kernel is the oracle; no_claim=that the kernel actually probes within
+    # the tuned window, only that the socket is configured to
+
+    def _tcp_pair(self):
+        srv = socket.socket()
+        self.addCleanup(srv.close)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        cli = socket.create_connection(srv.getsockname(), timeout=5)
+        self.addCleanup(cli.close)
+        conn, _ = srv.accept()
+        self.addCleanup(conn.close)
+        return conn
+
+    def _opt(self, name, darwin):
+        # CPython 3.9 does not export Darwin's idle knob, so the test spells it
+        # out the same way the implementation must.
+        return getattr(socket, name, darwin if sys.platform == "darwin" else None)
+
+    def test_keepalive_probes_are_tuned_for_a_minute(self):
+        conn = self._tcp_pair()
+        pc._enable_keepalive(conn)
+        self.assertTrue(
+            conn.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+            "SO_KEEPALIVE must be switched on")
+        knobs = ((self._opt("TCP_KEEPIDLE", 0x10), 30, "idle"),
+                 (self._opt("TCP_KEEPINTVL", 0x101), 10, "probe interval"),
+                 (self._opt("TCP_KEEPCNT", 0x102), 3, "probe count"))
+        for opt, expected, label in knobs:
+            if opt is None:
+                continue
+            with self.subTest(knob=label):
+                self.assertEqual(
+                    conn.getsockopt(socket.IPPROTO_TCP, opt), expected,
+                    f"the {label} must be tuned, not left at the platform "
+                    "default")
+
+    def test_a_refused_option_does_not_stop_the_others(self):
+        # A platform that refuses one knob (an older kernel, a socket type that
+        # does not take it) must still get the rest, and a console must never
+        # fail because a keepalive knob was rejected.
+        refused = (socket.IPPROTO_TCP, self._opt("TCP_KEEPINTVL", 0x101))
+        attempted = []
+
+        def record(level, opt, value):
+            attempted.append((level, opt, value))
+            if (level, opt) == refused:
+                raise OSError(errno.ENOPROTOOPT, "not here")
+
+        sock = mock.Mock()
+        sock.setsockopt.side_effect = record
+        pc._enable_keepalive(sock)  # the refusal must not escape
+        self.assertIn((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1), attempted,
+                      "keepalive must still be switched on")
+        count = self._opt("TCP_KEEPCNT", 0x102)
+        if count is not None:
+            # The count knob comes after the interval knob in the helper, so a
+            # helper that returned on the refusal would never reach it.
+            self.assertIn((socket.IPPROTO_TCP, count, 3), attempted,
+                          "a refused option must not abort the later ones")
+
+
 class WsConnectTests(unittest.TestCase):
-    # Value: protects=the upstream socket disables Nagle before the TLS upgrade; fails_when=the option is dropped or moved after the handshake; why_new=the diff's first NODELAY call site had no coverage; seam=none (create_connection/ssl mocked); no_claim=no real TLS handshake
+    # Value: protects=the upstream socket disables Nagle and arms keepalive before the TLS upgrade; fails_when=an option is dropped or moved after the handshake; why_new=the diff's first NODELAY call site had no coverage and keepalive is what finds a silently dead console; seam=none (create_connection/ssl mocked); no_claim=no real TLS handshake
 
     def test_nodelay_set_before_tls_wrap(self):
         raw = mock.Mock()
@@ -851,8 +920,13 @@ class WsConnectTests(unittest.TestCase):
             f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
         ).encode()
         raw.recv.side_effect = [response]
+        order = []
+        ctx.wrap_socket.side_effect = lambda *a, **k: (
+            order.append("wrap"), raw)[1]
         with mock.patch.object(pc.socket, "create_connection", return_value=raw), \
                 mock.patch.object(pc.ssl, "create_default_context", return_value=ctx), \
+                mock.patch.object(pc, "_enable_keepalive",
+                                  side_effect=lambda sock: order.append("keepalive")) as keepalive, \
                 mock.patch.object(pc.os, "urandom", return_value=b"\x01" * 16):
             sock, rest = pc.ws_connect("h", 8006, "n", 1,
                                        {"port": "5900", "ticket": "T"},
@@ -861,6 +935,14 @@ class WsConnectTests(unittest.TestCase):
         self.assertEqual(rest, b"")
         raw.setsockopt.assert_called_once_with(
             socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # Armed on the socket that becomes the console, and before the upgrade
+        # request goes out, so a peer that is already gone is found by probes
+        # rather than by waiting for a FIN that never comes.
+        keepalive.assert_called_once_with(raw)
+        # wrap_socket returns the same raw socket, so a call-argument check
+        # cannot tell the order; both calls are recorded on one timeline.
+        self.assertEqual(order, ["keepalive", "wrap"],
+                         "keepalive must be armed before the TLS wrap")
         # The option must be applied before any upgrade I/O happens.
         setsockopt_pos = raw.mock_calls.index(
             mock.call.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1))
@@ -1858,17 +1940,18 @@ class SessionLoopTests(unittest.TestCase):
                           "retrying", line)
 
     def test_the_readme_states_the_same_numbers_the_loop_uses(self):
-        # Value: protects=the retry count, spacing, and earned-reset window the
-        # Reconnect section promises a reader, against the three constants that
-        # actually decide them; fails_when=someone tunes a constant and leaves
-        # the prose describing the old tuning, so an operator sizing a firewall
-        # or an ssh rate limit reasons from a contract the tool no longer keeps;
-        # why_new=this diff rewrote that section around a reset window it also
-        # changed, which is exactly the edit that lets prose and code part
-        # company; seam=the two sentences are read out of README.md and matched
-        # to _RECONNECT_MAX, _RECONNECT_DELAY_S, and _RECONNECT_RESET_S;
-        # no_claim=that the section is well written or complete, only that its
-        # three numbers agree with the code
+        # Value: protects=the retry count, spacing, earned-reset window, and
+        # keepalive tuning the Reconnect section promises a reader, against the
+        # constants that actually decide them; fails_when=someone tunes a
+        # constant and leaves the prose describing the old tuning, so an
+        # operator sizing a firewall, an ssh rate limit, or a keepalive-aware
+        # proxy reasons from a contract the tool no longer keeps; why_new=this
+        # diff rewrote the section around a reset window and added a keepalive
+        # paragraph, which is exactly the edit that lets prose and code part
+        # company; seam=the sentences are read out of README.md and matched to
+        # _RECONNECT_MAX, _RECONNECT_DELAY_S, _RECONNECT_RESET_S, and the three
+        # keepalive constants; no_claim=that the section is well written or
+        # complete, only that its numbers agree with the code
         readme = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "README.md")
         with open(readme, encoding="utf-8") as fh:
@@ -1881,6 +1964,10 @@ class SessionLoopTests(unittest.TestCase):
         self.assertEqual((pc._RECONNECT_MAX, pc._RECONNECT_DELAY_S), (5, 2.0))
         self.assertIn("for a minute or more earns a fresh allowance", text)
         self.assertEqual(pc._RECONNECT_RESET_S, 60.0)
+        self.assertIn("with a 30-second idle time, a 10-second probe interval, "
+                      "and three unanswered probes", " ".join(text.split()))
+        self.assertEqual((pc._KEEPALIVE_IDLE_S, pc._KEEPALIVE_INTERVAL_S,
+                          pc._KEEPALIVE_COUNT), (30, 10, 3))
 
     def test_a_long_final_session_earns_another_attempt(self):
         # Value: protects=a console that came back and worked for a minute from
