@@ -23,6 +23,7 @@ Stdlib only; macOS only (iconutil, sips, codesign).
 
 import argparse
 import contextlib
+import json
 import os
 import plistlib
 import shutil
@@ -40,8 +41,25 @@ BUNDLE_ID = "se.corsinvest.cv4pve-vdi"
 # pointed here, rather than hardcoding the path in two places.
 INSTALL_ROOT = "/Applications"
 # The version the wrapped binary reports in its own window title; kept in
-# the plist only for Finder/Get Info display.
-DEFAULT_VERSION = "1.8.0"
+# the plist only for Finder/Get Info display. The upstream sync records the
+# release it installed in upstream.lock.json, so the plist cannot drift from
+# the binary that is actually in the bundle. VERSION is the fallback before
+# the first sync and the repo's own release number.
+def _default_version():
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        with open(os.path.join(here, "upstream.lock.json"),
+                  encoding="utf-8") as fh:
+            tag = json.load(fh).get("tag")
+    except (OSError, ValueError):
+        tag = None
+    if isinstance(tag, str) and tag:
+        return tag
+    with open(os.path.join(here, "VERSION"), encoding="utf-8") as fh:
+        return fh.read().strip()
+
+
+DEFAULT_VERSION = _default_version()
 
 # Transient names used while swapping a bundle into place. Every one of them
 # is <prefix><mark><kind>.<pid>, i.e. cv4pve-vdi.app.swap.old.4242.

@@ -13,7 +13,7 @@ not affiliated with Corsinvest or Proxmox.
 ## Requirements
 
 - [TigerVNC](https://www.tigervnc.org/) for macOS. Verified against 1.16.2.
-- cv4pve-vdi 1.8.0, the release whose `.vv` writer this matches. The `.vv`
+- cv4pve-vdi 1.8.1, the release whose `.vv` writer this matches. The `.vv`
   fields are unchanged in `Corsinvest.ProxmoxVE.Api.Extension` 9.2.6, so the
   wrapper works with a build that carries it too.
 - Python 3. Stdlib only, nothing to install. Verified on the macOS system
@@ -55,6 +55,24 @@ If TigerVNC is somewhere other than `/Applications`, point
 `CV4PVE_TIGERVNC_VIEWER` at the binary. cv4pve-vdi passes its own environment
 down, so export it before launching cv4pve-vdi, or set it in a
 `LaunchServices`-visible way.
+
+## Updating the wrapped app
+
+`sync_upstream.py` keeps the bundled cv4pve-vdi in step with its upstream
+release. `--check` reports the newest tag and the one that is wrapped, without
+downloading anything:
+
+```sh
+./sync_upstream.py --check
+```
+
+Run it with no arguments to download the macOS build for this machine, check
+the zip and the binary's architecture, rebuild the bundle, install it in
+`/Applications`, and record the tag and the asset's SHA-256 in
+`upstream.lock.json`. The bundle's Finder version comes from that lock, so it
+names the binary that is actually inside. A tag already recorded is not
+downloaded again unless `--force` asks for it, and a re-published tag whose
+digest changed is refused.
 
 ## What the wrapper does
 
