@@ -4,9 +4,11 @@
 `make_vdi_app.py` wraps a binary that someone else has to supply. That supply
 step is this script: it reads the latest Corsinvest release, downloads the
 macOS asset for this machine, checks the zip and the Mach-O, rebuilds the
-bundle with the release tag as its version, installs it, and records the tag
-and digest in upstream.lock.json. `make_vdi_app.py` reads that lock for its
-default version, so Finder and the binary cannot disagree.
+bundle with the release tag as its version and the repo's icon, installs it,
+and records the tag and digest in upstream.lock.json. `make_vdi_app.py` reads
+that lock for its default version, so Finder and the binary cannot disagree.
+The icon is passed on every rebuild because upstream ships a bare binary with
+no icon and `make_vdi_app.py` omits one from the bundle when not given one.
 
 `--check` only reports; it never downloads or writes. A tag already in the
 lock is not fetched again unless the download is forced, which keeps a routine
@@ -23,7 +25,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import urllib.error
 import urllib.request
 import zipfile
 
@@ -32,6 +33,7 @@ API = f"https://api.github.com/repos/{REPO}/releases/latest"
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCK = os.path.join(HERE, "upstream.lock.json")
 README = os.path.join(HERE, "README.md")
+ICON = os.path.join(HERE, "icon.svg")
 UA = "cv4pve-tigervnc-upstream-sync"
 
 # (asset name, Mach-O cputype). The asset name is what upstream publishes; the
@@ -49,17 +51,20 @@ class SyncError(Exception):
     pass
 
 
-def _get_json(url, opener=None):
-    opener = opener or urllib.request.urlopen
+def _get_json(url):
     req = urllib.request.Request(
         url, headers={"User-Agent": UA, "Accept": "application/vnd.github+json"})
-    with opener(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=20) as resp:
         return json.load(resp)
 
 
-def latest_release(get=None):
+def latest_release():
     """Return (tag, {asset name: download url}) for the newest release."""
-    data = (get or _get_json)(API)
+    data = _get_json(API)
+    if not isinstance(data, dict):
+        raise SyncError(
+            f"upstream release response is not a JSON object "
+            f"({type(data).__name__})")
     tag = str(data.get("tag_name") or "").lstrip("v")
     assets = {
         a.get("name"): a.get("browser_download_url")
@@ -84,50 +89,42 @@ def pick_asset(assets, machine=None):
     return name, url
 
 
-def read_lock(path=None):
-    path = path or LOCK
+def read_lock():
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(LOCK, encoding="utf-8") as fh:
             data = json.load(fh)
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
-        raise SyncError(f"cannot read {os.path.basename(path)}: {exc}")
+        raise SyncError(f"cannot read {os.path.basename(LOCK)}: {exc}")
     if not isinstance(data, dict):
-        raise SyncError(f"{os.path.basename(path)} is not a JSON object")
+        raise SyncError(f"{os.path.basename(LOCK)} is not a JSON object")
     return data
 
 
-def write_lock(data, path=None):
-    path = path or LOCK
-    tmp = path + ".tmp"
+def write_lock(data):
+    tmp = LOCK + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")
-        os.replace(tmp, path)
+        os.replace(tmp, LOCK)
     except OSError as exc:
-        raise SyncError(f"cannot write {os.path.basename(path)}: {exc}")
+        raise SyncError(f"cannot write {os.path.basename(LOCK)}: {exc}")
 
 
-def _digest(path):
+def _download(url, dest):
     hasher = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
-def _download(url, dest, opener=None):
-    opener = opener or urllib.request.urlopen
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
-        with opener(req, timeout=120) as resp, open(dest, "wb") as out:
+        with urllib.request.urlopen(req, timeout=120) as resp, \
+                open(dest, "wb") as out:
             for chunk in iter(lambda: resp.read(1 << 20), b""):
+                hasher.update(chunk)
                 out.write(chunk)
     except OSError as exc:
         raise SyncError(f"download failed: {exc}")
-    return _digest(dest)
+    return hasher.hexdigest()
 
 
 def _extract_binary(zip_path, dest_dir, machine=None):
@@ -161,32 +158,34 @@ def _extract_binary(zip_path, dest_dir, machine=None):
     return out
 
 
-def update_readme(tag, path=None):
+def update_readme(tag):
     """Point the requirement bullet at the release that is now wrapped."""
-    path = path or README
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(README, encoding="utf-8") as fh:
             text = fh.read()
     except OSError as exc:
-        raise SyncError(f"cannot read {os.path.basename(path)}: {exc}")
+        raise SyncError(f"cannot read {os.path.basename(README)}: {exc}")
     if len(_README_BULLET.findall(text)) != 1:
         raise SyncError(
             "the README requirement bullet for cv4pve-vdi is missing or "
             "duplicated")
     text = _README_BULLET.sub(f"- cv4pve-vdi {tag},", text, count=1)
     try:
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(README, "w", encoding="utf-8") as fh:
             fh.write(text)
     except OSError as exc:
-        raise SyncError(f"cannot write {os.path.basename(path)}: {exc}")
+        raise SyncError(f"cannot write {os.path.basename(README)}: {exc}")
 
 
-def rebuild(binary, tag, runner=None):
+def rebuild(binary, tag):
     """Build and install the bundle through the tool that owns that contract."""
-    runner = runner or subprocess.run
+    if not os.path.isfile(ICON):
+        raise SyncError(
+            f"the bundle icon is missing: {ICON}; a rebuild without it would "
+            "replace the installed app's icon with a generic one")
     cmd = [sys.executable, os.path.join(HERE, "make_vdi_app.py"),
-           "--binary", binary, "--version", tag, "--install"]
-    proc = runner(cmd, capture_output=True, text=True)
+           "--binary", binary, "--icon", ICON, "--version", tag, "--install"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise SyncError(

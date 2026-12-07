@@ -70,9 +70,10 @@ Run it with no arguments to download the macOS build for this machine, check
 the zip and the binary's architecture, rebuild the bundle, install it in
 `/Applications`, and record the tag and the asset's SHA-256 in
 `upstream.lock.json`. The bundle's Finder version comes from that lock, so it
-names the binary that is actually inside. A tag already recorded is not
-downloaded again unless `--force` asks for it, and a re-published tag whose
-digest changed is refused.
+names the binary that is actually inside. The rebuild passes `icon.svg`, so a
+sync cannot replace the app icon with the generic one; replace that file to
+use a different icon. A tag already recorded is not downloaded again unless
+`--force` asks for it, and a re-published tag whose digest changed is refused.
 
 ## What the wrapper does
 
@@ -349,3 +350,7 @@ Everything else was written for this repo. `.vv` field names and the ticket
 format come from reading `Corsinvest/cv4pve-api-dotnet`
 `RemoteViewerHelper.CreateVncWebSocketBridgeAsync` and `PVE::API2::Nodes.pm` at
 the versions named above.
+
+`icon.svg` is the cv4pve-vdi icon from that project's repository
+(`docs/public/icon.svg`). Its pictogram is Lucide's "screen-share", used under
+the ISC license.

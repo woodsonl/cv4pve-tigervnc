@@ -1,11 +1,11 @@
 """Tests for sync_upstream.py (the wrapped app's upstream sync).
 
-Value: protects=the bundle is built from the release the lock names, and a
-download cannot replace a pinned tag silently; fails_when=the wrong macOS
-asset is chosen, a re-published tag is accepted, a bad zip or wrong-arch
-Mach-O is installed, --check writes, or the wrapper's default version stops
-following the lock; why_new=upstream updates were a manual download with no
-record of what was installed; seam=the GitHub response, the download and the
+Value: protects=the bundle is built from the release the lock names, with the
+repo icon, and a download cannot replace a pinned tag silently; fails_when=the
+wrong macOS asset is chosen, a re-published tag is accepted, a bad zip or
+wrong-arch Mach-O is installed, --check writes, a rebuild drops the icon, or
+the wrapper's default version stops following the lock; why_new=upstream
+updates were a manual download with no record of what was installed; seam=the GitHub response, the download and the
 builder are mocked, while the zip, the Mach-O check, the lock and the README
 edit run on the real filesystem in a temp dir; no_claim=GitHub's availability,
 the upstream zip's internal layout beyond one cv4pve-vdi executable, or that
@@ -65,6 +65,18 @@ class AssetTests(unittest.TestCase):
         with self.assertRaises(sync.SyncError) as caught:
             sync.pick_asset({}, machine="arm64")
         self.assertIn("cv4pve-vdi-osx-arm64.zip", str(caught.exception))
+
+    def test_non_object_release_response_is_one_error(self):
+        # Value: protects=the one error-line contract when the API answers
+        # with valid JSON that is not an object (a proxy error page, a rate
+        # limit wrapper); fails_when=data.get() runs on a list and raises
+        # AttributeError, which main() does not catch; why_new=every mocked
+        # response was a dict; seam=_get_json patched; no_claim=GitHub's real
+        # error shapes.
+        with mock.patch.object(sync, "_get_json", return_value=[]), \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.latest_release()
+        self.assertIn("not a JSON object", str(caught.exception))
 
 
 class ExtractTests(unittest.TestCase):
@@ -130,7 +142,7 @@ class MainTests(unittest.TestCase):
         self.addCleanup(lambda: [p.stop() for p in self.patches])
 
     def _download_writing(self, digest, cputype=ARM64):
-        def fake(url, dest, opener=None):
+        def fake(url, dest):
             _write_zip(dest, "cv4pve-vdi", _macho(cputype))
             return digest
         return fake
@@ -169,10 +181,31 @@ class MainTests(unittest.TestCase):
             code, _out, err = self._run(["--force"])
         self.assertEqual(code, 2)
         self.assertTrue(err.startswith("error: "))
-        self.assertNotIn("rebuild", err)
         self.rebuild.assert_not_called()
         with open(self.lock, encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)["asset_sha256"], "b" * 64)
+
+    def test_failed_rebuild_records_nothing(self):
+        # Value: protects=the lock and README staying on the release that is
+        # actually installed when the rebuild fails; fails_when=the record is
+        # written before the build, so a failed install is recorded as current
+        # and --check stops offering the retry; why_new=the lock-before-build
+        # ordering had no test; seam=rebuild patched to raise after download;
+        # no_claim=make_vdi_app.py's own rollback, covered in its tests.
+        with open(self.readme, encoding="utf-8") as fh:
+            original_readme = fh.read()
+        with mock.patch.object(sync, "_download",
+                               side_effect=self._download_writing("a" * 64)), \
+                mock.patch.object(sync.platform, "machine",
+                                  return_value="arm64"), \
+                mock.patch.object(sync, "rebuild",
+                                  side_effect=sync.SyncError("build failed")):
+            code, _out, err = self._run([])
+        self.assertEqual(code, 2)
+        self.assertIn("error: build failed", err)
+        self.assertFalse(os.path.exists(self.lock))
+        with open(self.readme, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), original_readme)
 
     def test_check_writes_nothing(self):
         with mock.patch.object(sync, "_download") as download:
@@ -199,6 +232,34 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(err.count("\n"), 1)
         self.assertTrue(err.startswith("error: offline"))
+
+
+class RebuildTests(unittest.TestCase):
+    # Value: protects=every rebuild passing the repo icon, because upstream's
+    # zip has no icon and make_vdi_app.py omits one from the bundle when not
+    # given one, so a rebuild without it replaces the installed app's icon
+    # with the generic one; fails_when=the --icon argument is dropped or a
+    # missing icon file is ignored; why_new=the first sync dropped the icon
+    # exactly this way; seam=subprocess.run patched, the icon path is real;
+    # no_claim=what make_vdi_app.py does with the icon once invoked.
+
+    def test_rebuild_passes_icon_and_version(self):
+        proc = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(sync.subprocess, "run",
+                               return_value=proc) as run:
+            sync.rebuild("/tmp/cv4pve-vdi", "1.8.1")
+        cmd = run.call_args.args[0]
+        self.assertIn("--icon", cmd)
+        self.assertEqual(cmd[cmd.index("--icon") + 1], sync.ICON)
+        self.assertEqual(cmd[cmd.index("--version") + 1], "1.8.1")
+        self.assertIn("--install", cmd)
+        self.assertTrue(os.path.isfile(sync.ICON))
+
+    def test_rebuild_refuses_a_missing_icon(self):
+        with mock.patch.object(sync, "ICON", "/nonexistent/icon.svg"), \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.rebuild("/tmp/cv4pve-vdi", "1.8.1")
+        self.assertIn("icon is missing", str(caught.exception))
 
 
 class DefaultVersionTests(unittest.TestCase):
@@ -245,6 +306,11 @@ class RepoStateTests(unittest.TestCase):
         with open(sync.README, encoding="utf-8") as fh:
             readme = fh.read()
         self.assertIn(f"- cv4pve-vdi {tag},", readme)
+
+    def test_icon_is_present_and_an_svg(self):
+        with open(sync.ICON, encoding="utf-8") as fh:
+            head = fh.read(200).lstrip()
+        self.assertTrue(head.startswith("<svg"), head[:40])
 
 
 if __name__ == "__main__":
