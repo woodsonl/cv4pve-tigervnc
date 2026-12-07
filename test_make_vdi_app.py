@@ -298,7 +298,8 @@ class PlistTests(unittest.TestCase):
             self.assertEqual(d["CFBundleVersion"], good)
             self.assertEqual(d["CFBundleShortVersionString"], short)
         for bad in ("1.8.0-beta", "v1.8.0", "1.8.0.1", "", " ", "1..8",
-                    "1.8.", "1 . 8", "\u0661.8.0", "1.0\x01"):
+                    "1.8.", "1 . 8", "\u0661.8.0", "1.0\x01", "1.8\n",
+                    "1.8.1\n", None, 18, b"1.8.0"):
             with self.assertRaises(mva.BundleError, msg=repr(bad)):
                 mva.plist_dict(bad)
 

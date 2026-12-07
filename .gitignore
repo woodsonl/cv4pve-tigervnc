@@ -2,3 +2,7 @@ __pycache__/
 .gstack/
 .context/
 .ruff_cache/
+.sync.lock
+VERSION.*.tmp
+README.*.tmp
+upstream.lock.*.tmp

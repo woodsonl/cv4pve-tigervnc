@@ -18,6 +18,7 @@ refused, because GitHub orders "latest" by creation time rather than version.
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import http.client
 import json
@@ -25,6 +26,8 @@ import os
 import platform
 import plistlib
 import re
+import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -32,6 +35,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 
 REPO = "Corsinvest/cv4pve-vdi"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -52,22 +56,71 @@ _ARCH = {
     "x86_64": ("cv4pve-vdi-osx-x64.zip", 0x01000007),
 }
 _MACHO_64_LE = b"\xcf\xfa\xed\xfe"
+_MH_EXECUTE = 2
 _README_BULLET = re.compile(r"^- cv4pve-vdi [0-9]+(\.[0-9]+)+,", re.M)
-_TAG = re.compile(r"^[0-9]+(\.[0-9]+){1,2}$")
-# GitHub serves release assets from github.com and redirects to this host.
-# urllib would also accept file:, ftp:, data: and cleartext http:, so the URL
-# taken from the release JSON is checked before it reaches the downloader.
+_TAG = re.compile(r"^[0-9]+(\.[0-9]+){0,2}$")
+# GitHub serves release assets from github.com and redirects to these hosts.
+# urllib would also accept file:, ftp:, data: and cleartext http:, and its
+# default opener follows redirects without re-checking, so both the initial
+# URL and every redirect hop are validated against this boundary.
 _ASSET_HOSTS = {"github.com", "objects.githubusercontent.com"}
+_DOWNLOAD_HOSTS = _ASSET_HOSTS | {"release-assets.githubusercontent.com"}
+# The macOS asset is about 175 MB. The cap is a further six-fold margin: a
+# response larger than this is not a release asset this tool can use, and
+# refusing it beats filling the temp filesystem streaming to EOF.
+_MAX_ASSET_BYTES = 1 << 30
+_TEMP_PREFIXES = ("VERSION.", "README.", "upstream.lock.")
 
 
 class SyncError(Exception):
     pass
 
 
+def _url_parts(url):
+    """Split a URL for trust checks; a malformed port is a refused URL."""
+    parts = urllib.parse.urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        raise SyncError(f"refusing an untrusted URL: {url}")
+    return parts, port
+
+
+def _host_allowed(parts, port, hosts):
+    return (parts.scheme == "https"
+            and (parts.hostname or "").lower() in hosts
+            and not parts.username and not parts.password
+            and port in (None, 443))
+
+
+class _RedirectGuard(urllib.request.HTTPRedirectHandler):
+    """Revalidate every redirect hop against the same trust boundary.
+
+    The default handler follows redirects to http, https, or ftp on any host,
+    which would silently undo the initial URL check after the first 302.
+    """
+
+    def __init__(self, hosts):
+        super().__init__()
+        self._hosts = hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parts, port = _url_parts(newurl)
+        if not _host_allowed(parts, port, self._hosts):
+            raise SyncError(f"refusing a redirect to {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open(url, headers, hosts, timeout):
+    req = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(_RedirectGuard(hosts))
+    return opener.open(req, timeout=timeout)
+
+
 def _get_json(url):
-    req = urllib.request.Request(
-        url, headers={"User-Agent": UA, "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with _open(url, {"User-Agent": UA,
+                     "Accept": "application/vnd.github+json"},
+               {"api.github.com"}, timeout=20) as resp:
         return json.load(resp)
 
 
@@ -79,7 +132,7 @@ def latest_release():
             f"upstream release response is not a JSON object "
             f"({type(data).__name__})")
     tag = str(data.get("tag_name") or "").lstrip("v")
-    if not _TAG.match(tag):
+    if not _TAG.fullmatch(tag):
         raise SyncError(
             f"upstream tag is not one to three dot-separated integers: "
             f"{tag!r}")
@@ -109,10 +162,13 @@ def _machine():
     if machine == "x86_64" and sys.platform == "darwin":
         try:
             proc = subprocess.run(
-                ["sysctl", "-n", "hw.optional.arm64"],
+                ["/usr/sbin/sysctl", "-n", "hw.optional.arm64"],
                 capture_output=True, text=True, check=False)
-        except OSError:
-            return machine
+        except OSError as exc:
+            # Guessing x86_64 here would install the Intel build on Apple
+            # Silicon and pin it in the lock, so detection failure is fatal.
+            raise SyncError(
+                f"cannot determine this Mac's native architecture: {exc}")
         if proc.returncode == 0 and proc.stdout.strip() == "1":
             return "arm64"
     return machine
@@ -131,17 +187,22 @@ def pick_asset(assets, machine=None):
     return name, url
 
 
-def _check_asset_url(url):
-    """Refuse anything but HTTPS from the hosts GitHub serves assets from.
+def _check_asset_url(url, tag, name):
+    """Refuse anything but this release's asset URL on a GitHub host.
 
     The URL comes from the release JSON, so it is input, not a constant.
     urllib dispatches file:, ftp:, data: and cleartext http: as happily as
     https:, and a cleartext download can be replaced in transit by any
-    well-formed Mach-O that passes the structural checks.
+    well-formed Mach-O that passes the structural checks. On github.com the
+    path must name exactly this repo, this validated tag, and this asset;
+    the signed objects host carries no readable path to check.
     """
-    parts = urllib.parse.urlsplit(url)
+    parts, port = _url_parts(url)
     host = (parts.hostname or "").lower()
-    if parts.scheme != "https" or host not in _ASSET_HOSTS:
+    if not _host_allowed(parts, port, _ASSET_HOSTS):
+        raise SyncError(f"refusing an untrusted download URL: {url}")
+    if host == "github.com" and parts.path != (
+            f"/{REPO}/releases/download/v{tag}/{name}"):
         raise SyncError(f"refusing an untrusted download URL: {url}")
 
 
@@ -165,33 +226,66 @@ def write_lock(data):
 
 
 def _replace_text(path, text, what):
-    """Write a file through a temp sibling so an interruption cannot truncate it."""
+    """Write a file through a temp sibling so an interruption cannot truncate it.
+
+    mkstemp creates the temp file 0600, so the destination's mode is carried
+    over explicitly; otherwise a sync would make tracked files owner-only.
+    The temp file is removed on any failure, including an interrupt, and the
+    parent directory is fsynced after the rename so the rename itself is
+    durable.
+    """
     directory = os.path.dirname(path) or HERE
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        mode = 0o644
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=what + ".", suffix=".tmp")
     try:
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.close(fd)
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise SyncError(f"cannot write {os.path.basename(path)}: {exc}")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
-def write_version(tag):
-    """Keep the repo's own release number on the release that is wrapped."""
-    _replace_text(VERSION_FILE, tag + "\n", "VERSION")
+def _sha256_file(path):
+    hasher = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def _download(url, dest):
     hasher = hashlib.sha256()
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    total = 0
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp, \
-                open(dest, "wb") as out:
+        with _open(url, {"User-Agent": UA}, _DOWNLOAD_HOSTS,
+                   timeout=120) as resp, open(dest, "wb") as out:
             for chunk in iter(lambda: resp.read(1 << 20), b""):
+                total += len(chunk)
+                if total > _MAX_ASSET_BYTES:
+                    raise SyncError(
+                        f"download exceeds {_MAX_ASSET_BYTES} bytes; "
+                        "refusing to continue")
                 hasher.update(chunk)
                 out.write(chunk)
     except (OSError, http.client.HTTPException) as exc:
@@ -205,9 +299,6 @@ def _extract_binary(zip_path, dest_dir, machine=None):
     _name, cputype = _ARCH.get(machine, ("", None))
     try:
         with zipfile.ZipFile(zip_path) as zf:
-            bad = zf.testzip()
-            if bad:
-                raise SyncError(f"corrupt member in the upstream zip: {bad}")
             members = [n for n in zf.namelist()
                        if os.path.basename(n) == "cv4pve-vdi"
                        and not n.endswith("/")]
@@ -215,25 +306,41 @@ def _extract_binary(zip_path, dest_dir, machine=None):
                 raise SyncError(
                     "expected one cv4pve-vdi executable in the zip, "
                     f"found {len(members)}")
+            info = zf.getinfo(members[0])
+            if info.file_size > _MAX_ASSET_BYTES:
+                raise SyncError(
+                    "the cv4pve-vdi member declares "
+                    f"{info.file_size} bytes; refusing to extract it")
+            # extract() CRC-checks the member as it writes it, so no separate
+            # testzip() pass over the whole archive is needed.
             out = zf.extract(members[0], dest_dir)
     except zipfile.BadZipFile as exc:
         raise SyncError(f"upstream asset is not a zip: {exc}")
-    except RuntimeError as exc:
+    except (RuntimeError, EOFError, struct.error, zlib.error,
+            zipfile.LargeZipFile) as exc:
         raise SyncError(f"cannot extract the upstream zip: {exc}")
     os.chmod(out, 0o755)
     with open(out, "rb") as fh:
-        header = fh.read(8)
-    if len(header) != 8 or header[:4] != _MACHO_64_LE:
+        header = fh.read(16)
+    if len(header) != 16 or header[:4] != _MACHO_64_LE:
         raise SyncError("the extracted cv4pve-vdi is not a 64-bit Mach-O")
     if cputype is None or struct.unpack("<I", header[4:8])[0] != cputype:
         raise SyncError(
             "the extracted cv4pve-vdi does not match this machine's "
             f"architecture ({machine})")
+    if struct.unpack("<I", header[12:16])[0] != _MH_EXECUTE:
+        raise SyncError(
+            "the extracted cv4pve-vdi is not an executable Mach-O")
     return out
 
 
-def update_readme(tag):
-    """Point the requirement bullet at the release that is now wrapped."""
+def _readme_text():
+    """The README text, once its requirement bullet is proven to be singular.
+
+    Split out so main() can preflight the bullet before downloading and
+    rebuilding: a cosmetic README problem should abort before the app is
+    replaced, not after a successful install.
+    """
     try:
         with open(README, encoding="utf-8") as fh:
             text = fh.read()
@@ -243,6 +350,12 @@ def update_readme(tag):
         raise SyncError(
             "the README requirement bullet for cv4pve-vdi is missing or "
             "duplicated")
+    return text
+
+
+def update_readme(tag):
+    """Point the requirement bullet at the release that is now wrapped."""
+    text = _readme_text()
     text = _README_BULLET.sub(lambda _m: f"- cv4pve-vdi {tag},", text, count=1)
     # Rewrite through a temp file: a truncating in-place write interrupted by
     # ENOSPC or a signal leaves a tracked file half-written, and the next run
@@ -256,6 +369,11 @@ def rebuild(binary, tag):
         raise SyncError(
             f"the bundle icon is missing: {ICON}; a rebuild without it would "
             "replace the installed app's icon with a generic one")
+    if ICON.endswith(".svg") and shutil.which("magick") is None:
+        raise SyncError(
+            "ImageMagick (magick) is required to build the bundle icon from "
+            "icon.svg but was not found in PATH; install ImageMagick or "
+            "replace icon.svg with an .icns or .png")
     cmd = [sys.executable, os.path.join(HERE, "make_vdi_app.py"),
            "--binary", binary, "--icon", ICON, "--version", tag, "--install"]
     try:
@@ -275,7 +393,27 @@ def rebuild(binary, tag):
 
 
 def _parse_tag(tag):
-    return tuple(int(part) for part in tag.split("."))
+    """A tag as a three-part tuple, so 1.8 and 1.8.0 compare equal."""
+    parts = tuple(int(part) for part in tag.split("."))
+    return parts + (0,) * (3 - len(parts))
+
+
+def _same_tag(first, second):
+    """Tag equality in semantic form; unparsable values compare as strings."""
+    if (isinstance(first, str) and isinstance(second, str)
+            and _TAG.fullmatch(first) and _TAG.fullmatch(second)):
+        return _parse_tag(first) == _parse_tag(second)
+    return first == second
+
+
+def _version_file_value():
+    """The tag in VERSION, or None when it cannot be read as one."""
+    try:
+        with open(VERSION_FILE, encoding="utf-8") as fh:
+            value = fh.read().strip()
+    except (OSError, ValueError):
+        return None
+    return value or None
 
 
 def installed_tag():
@@ -285,8 +423,59 @@ def installed_tag():
             plist = plistlib.load(fh)
     except (OSError, ValueError):
         return None
+    if not isinstance(plist, dict):
+        return None
     value = plist.get("CFBundleShortVersionString")
     return value if isinstance(value, str) and value else None
+
+
+def _installed_binary_ok():
+    """Whether the installed executable is present and is this arch's Mach-O.
+
+    A current-version plist over a deleted or replaced binary must not count
+    as current, or the skip would never heal it.
+    """
+    exe = os.path.join(INSTALLED_APP, "Contents", "MacOS", "cv4pve-vdi")
+    if not os.path.isfile(exe) or not os.access(exe, os.X_OK):
+        return False
+    try:
+        entry = _ARCH.get(_machine())
+    except SyncError:
+        return False
+    if entry is None:
+        return False
+    _name, cputype = entry
+    try:
+        with open(exe, "rb") as fh:
+            header = fh.read(16)
+    except OSError:
+        return False
+    return (len(header) == 16 and header[:4] == _MACHO_64_LE
+            and struct.unpack("<I", header[4:8])[0] == cputype
+            and struct.unpack("<I", header[12:16])[0] == _MH_EXECUTE)
+
+
+def _acquire_sync_lock():
+    """Take the exclusive sync lock, sweeping stale own temp files first.
+
+    Two overlapping runs could interleave install and record writes and
+    leave the three repo files naming different tags. The lock file lives
+    beside the lock it protects; holding it makes the startup sweep of our
+    own temp prefixes safe.
+    """
+    directory = os.path.dirname(LOCK) or HERE
+    fd = os.open(os.path.join(directory, ".sync.lock"),
+                 os.O_CREAT | os.O_APPEND | os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise SyncError("another sync_upstream.py run is already in progress")
+    for entry in os.listdir(directory):
+        if entry.startswith(_TEMP_PREFIXES) and entry.endswith(".tmp"):
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(directory, entry))
+    return fd
 
 
 def main(argv=None):
@@ -298,57 +487,102 @@ def main(argv=None):
         "--force", action="store_true",
         help="download and rebuild even when the lock names the latest release")
     args = parser.parse_args(argv)
+    lock_fd = None
     try:
         tag, assets = latest_release()
         locked = read_lock()
         locked_tag = locked.get("tag")
+        if locked_tag is not None and not (
+                isinstance(locked_tag, str) and _TAG.fullmatch(locked_tag)):
+            raise SyncError(
+                f"the tag recorded in {os.path.basename(LOCK)} is "
+                f"malformed: {locked_tag!r}")
         installed = installed_tag()
+        is_current = (_same_tag(locked_tag, tag)
+                      and _same_tag(installed, tag)
+                      and _installed_binary_ok())
         if args.check:
-            current = locked_tag == tag and installed == tag
-            print(f"upstream: {tag} {'current' if current else 'available'} "
+            print(f"upstream: {tag} {'current' if is_current else 'available'} "
                   f"(wrapped {locked_tag or 'nothing'}, "
                   f"installed {installed or 'nothing'})")
             return 0
+        lock_fd = _acquire_sync_lock()
+        # Re-read under the lock: another run may have finished between the
+        # check above and acquiring it.
+        locked = read_lock()
+        locked_tag = locked.get("tag")
+        if locked_tag is not None and not (
+                isinstance(locked_tag, str) and _TAG.fullmatch(locked_tag)):
+            raise SyncError(
+                f"the tag recorded in {os.path.basename(LOCK)} is "
+                f"malformed: {locked_tag!r}")
+        installed = installed_tag()
+        is_current = (_same_tag(locked_tag, tag)
+                      and _same_tag(installed, tag)
+                      and _installed_binary_ok())
         # /releases/latest is ordered by creation time, not version, so a
         # hotfix cut from an older branch can arrive as "latest". Installing it
-        # would downgrade the app and record the downgrade as an update.
-        if (not args.force and isinstance(locked_tag, str)
-                and _TAG.match(locked_tag) and _parse_tag(tag)
-                < _parse_tag(locked_tag)):
-            raise SyncError(
-                f"upstream latest {tag} is older than the wrapped "
-                f"{locked_tag}; use --force to downgrade")
+        # would downgrade the app and record the downgrade as an update. The
+        # floor is the newest tag any record names, so an interrupt after the
+        # install but before the lock write cannot reopen the downgrade path.
+        if not args.force:
+            floor = None
+            for candidate in (locked_tag, installed, _version_file_value()):
+                if (isinstance(candidate, str) and _TAG.fullmatch(candidate)
+                        and (floor is None
+                             or _parse_tag(candidate) > _parse_tag(floor))):
+                    floor = candidate
+            if floor is not None and _parse_tag(tag) < _parse_tag(floor):
+                raise SyncError(
+                    f"upstream latest {tag} is older than {floor}; "
+                    "use --force to downgrade")
         # The lock alone is not proof the app is there: a fresh clone carries
         # the lock but no bundle, and deleting the app leaves the same state.
-        if locked_tag == tag and installed == tag and not args.force:
-            # The lock and the bundle agree; the README may still lag if a
-            # previous run failed after the install, so reconcile it too.
+        if is_current and not args.force:
+            # Lock and bundle agree; records may still lag if a previous run
+            # failed after the install, so reconcile VERSION and README too.
+            if _version_file_value() != tag:
+                _replace_text(VERSION_FILE, tag + "\n", "VERSION")
             update_readme(tag)
             print(f"upstream: already at {tag}")
             return 0
+        _readme_text()
         name, url = pick_asset(assets)
-        _check_asset_url(url)
+        _check_asset_url(url, tag, name)
         with tempfile.TemporaryDirectory(prefix="cv4pve-sync.") as work:
             zip_path = os.path.join(work, name)
             digest = _download(url, zip_path)
-            if locked_tag == tag and locked.get("asset") == name:
-                recorded = locked.get("asset_sha256")
-                if not recorded and not args.force:
+            binary = _extract_binary(zip_path, work)
+            binary_digest = _sha256_file(binary)
+            if _same_tag(locked_tag, tag) and locked.get("asset") == name:
+                recorded_zip = locked.get("asset_sha256")
+                recorded_binary = locked.get("binary_sha256")
+                if not recorded_zip and not recorded_binary and not args.force:
                     raise SyncError(
                         f"the lock records {tag} without a digest; use "
                         "--force to accept this download")
-                if recorded and recorded != digest:
+                if recorded_binary and recorded_binary != binary_digest:
+                    raise SyncError(
+                        f"{tag} was re-published with a different binary "
+                        f"digest: {recorded_binary} != {binary_digest}")
+                if (not recorded_binary and recorded_zip
+                        and recorded_zip != digest):
                     raise SyncError(
                         f"{tag} was re-published with a different digest: "
-                        f"{recorded} != {digest}")
-            binary = _extract_binary(zip_path, work)
+                        f"{recorded_zip} != {digest}")
             rebuild(binary, tag)
+        actual = installed_tag()
+        if not _same_tag(actual, tag):
+            raise SyncError(
+                f"the installed app reports {actual or 'nothing'}, expected "
+                f"{tag}; nothing was recorded")
         # The lock is the source of truth about what was installed, so it is
-        # written before the README. A failed README leaves the app and the
-        # lock agreeing and is reconciled by the next run's current branch.
-        write_version(tag)
+        # written first. A failed VERSION or README write leaves the lock and
+        # the app agreeing and is reconciled by the next run.
         write_lock({"repo": REPO, "tag": tag, "asset": name,
-                    "asset_sha256": digest, "url": url})
+                    "asset_sha256": digest, "binary_sha256": binary_digest,
+                    "url": url})
+        _replace_text(VERSION_FILE, tag + "\n", "VERSION")
         update_readme(tag)
         print(f"upstream: updated to {tag} (sha256 {digest[:12]})")
         return 0
@@ -357,8 +591,11 @@ def main(argv=None):
         return 130
     except (SyncError, OSError, ValueError,
             http.client.HTTPException) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {' '.join(str(exc).split())}", file=sys.stderr)
         return 2
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ BUNDLE_ID = "se.corsinvest.cv4pve-vdi"
 # Where --install puts the bundle. Named so main() can tell that --out already
 # pointed here, rather than hardcoding the path in two places.
 INSTALL_ROOT = "/Applications"
-_VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+){1,2}$")
+_VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+){0,2}$")
 
 
 def _default_version():
@@ -56,17 +56,18 @@ def _default_version():
     try:
         with open(os.path.join(here, "upstream.lock.json"),
                   encoding="utf-8") as fh:
-            tag = json.load(fh).get("tag")
+            parsed = json.load(fh)
     except (OSError, ValueError):
-        tag = None
-    if isinstance(tag, str) and _VERSION_RE.match(tag):
+        parsed = None
+    tag = parsed.get("tag") if isinstance(parsed, dict) else None
+    if isinstance(tag, str) and _VERSION_RE.fullmatch(tag):
         return tag
     try:
         with open(os.path.join(here, "VERSION"), encoding="utf-8") as fh:
             version = fh.read().strip()
-    except OSError:
+    except (OSError, ValueError):
         return "0.0.0"
-    return version if _VERSION_RE.match(version) else "0.0.0"
+    return version if _VERSION_RE.fullmatch(version) else "0.0.0"
 
 
 # Kept for the CLI default and callers that want the resolved value; the
@@ -133,9 +134,7 @@ def _check_version(version):
     and it runs before the bundle is signed or published, so a bad version never
     leaves a half-built bundle in place.
     """
-    parts = version.split(".") if version else []
-    if not parts or not all(
-            p.isascii() and p.isdigit() for p in parts) or len(parts) > 3:
+    if not isinstance(version, str) or not _VERSION_RE.fullmatch(version):
         raise BundleError(
             "--version must be one to three dot-separated integers, for "
             f"example 1.8.0: {version!r}")

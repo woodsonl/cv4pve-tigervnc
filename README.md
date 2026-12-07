@@ -18,6 +18,10 @@ not affiliated with Corsinvest or Proxmox.
   wrapper works with a build that carries it too.
 - Python 3. Stdlib only, nothing to install. Verified on the macOS system
   Python 3.9.6.
+- ImageMagick (`magick` in `PATH`), only for rebuilding the bundle icon from
+  `icon.svg` during a sync. The sync checks for it before downloading and
+  stops with a clear error when it is missing; an `.icns` or `.png` icon in
+  its place needs no ImageMagick.
 
 ## Setup
 
@@ -79,7 +83,12 @@ A release is skipped only when both the lock and the installed bundle name it,
 so a fresh clone and a deleted app both install. A latest release older than
 the wrapped one is refused, because GitHub orders "latest" by creation time
 rather than version. `--force` re-downloads and accepts a tag whose digest is
-not yet recorded. A re-published tag whose digest changed is refused. The lock
+not yet recorded. For the recorded asset, a re-published tag whose extracted
+binary digest changed is refused, even with `--force` (edit the lock by hand
+to override it deliberately); a re-packaged zip containing the same binary is
+accepted and its new zip digest recorded. The lock records one asset, the
+build for the machine that last synced, so switching architecture starts a
+new trust-on-first-use pin for that asset. The lock
 is a record of what was installed and a tripwire for a re-published tag, not a
 signature: the binary is checked for shape and architecture, not for an
 upstream signature. `--install` normally needs no `sudo`; running the sync as
