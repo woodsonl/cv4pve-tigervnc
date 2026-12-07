@@ -19,9 +19,9 @@ not affiliated with Corsinvest or Proxmox.
 - Python 3. Stdlib only, nothing to install. Verified on the macOS system
   Python 3.9.6.
 - ImageMagick (`magick` in `PATH`), only for rebuilding the bundle icon from
-  `icon.svg` during a sync. The sync checks for it before downloading and
-  stops with a clear error when it is missing; an `.icns` or `.png` icon in
-  its place needs no ImageMagick.
+  `icon.svg` during a sync. The sync checks for it at rebuild time, after
+  downloading, and stops with a clear error when it is missing. Used on its
+  own, `make_vdi_app.py` needs no ImageMagick for an `.icns` or `.png` icon.
 
 ## Setup
 
@@ -73,11 +73,13 @@ downloading anything:
 Run it with no arguments to download the macOS build for this machine, check
 the zip and the binary's architecture, rebuild the bundle, install it in
 `/Applications`, and record the tag and the asset's SHA-256 in
-`upstream.lock.json`. The bundle's Finder version comes from that lock, so it
-names the binary that is actually inside; `VERSION` is written at the same
-time as the repo's release number and the fallback for a copied-around
-`make_vdi_app.py`. The rebuild passes `icon.svg`, so a sync cannot replace the
-app icon with the generic one; replace that file to use a different icon.
+`upstream.lock.json`. The rebuild passes the release tag as the bundle
+version, so it names the binary that is actually inside, and the lock then
+records that tag. `VERSION` is written in the same run, as the repo's
+release number and the fallback a copied-around `make_vdi_app.py` uses when
+no valid lock tag is present. The rebuild passes `icon.svg`, so a sync cannot
+replace the app icon with the generic one; replace that file to use a
+different icon.
 
 A release is skipped only when both the lock and the installed bundle name it,
 so a fresh clone and a deleted app both install. A latest release older than
@@ -91,8 +93,8 @@ build for the machine that last synced, so switching architecture starts a
 new trust-on-first-use pin for that asset. The lock
 is a record of what was installed and a tripwire for a re-published tag, not a
 signature: the binary is checked for shape and architecture, not for an
-upstream signature. `--install` normally needs no `sudo`; running the sync as
-root would leave root-owned files in the repository.
+upstream signature. The install step normally needs no `sudo`; running the
+sync as root would leave root-owned files in the repository.
 
 ## What the wrapper does
 
