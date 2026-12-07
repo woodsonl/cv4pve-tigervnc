@@ -168,6 +168,60 @@ class ExtractTests(unittest.TestCase):
                 sync._extract_binary(path, work, machine="arm64")
             self.assertIn("not a zip", str(caught.exception))
 
+    def test_no_executable_is_refused(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "a.zip")
+            _write_zip(path, "pkg/readme.txt", b"hi")
+            with self.assertRaises(sync.SyncError) as caught:
+                sync._extract_binary(path, work, machine="arm64")
+            self.assertIn("found 0", str(caught.exception))
+
+    def test_two_executables_are_refused(self):
+        # Value: protects=the ambiguity of a zip with more than one candidate,
+        # where picking the first would be an arbitrary choice; fails_when=the
+        # member filter stops counting matches; why_new=only the happy path
+        # and the wrong-arch case were tested; seam=real zip with two members
+        # named cv4pve-vdi; no_claim=how upstream lays out its archives.
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "a.zip")
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr("a/cv4pve-vdi", _macho(ARM64))
+                zf.writestr("b/cv4pve-vdi", _macho(ARM64))
+            with self.assertRaises(sync.SyncError) as caught:
+                sync._extract_binary(path, work, machine="arm64")
+            self.assertIn("found 2", str(caught.exception))
+
+    def test_corrupt_member_is_refused(self):
+        # Value: protects=the CRC check that runs before extraction;
+        # fails_when=testzip() is dropped and a damaged member is extracted;
+        # why_new=only the zip container's validity was tested; seam=a zip
+        # with its member bytes flipped on disk; no_claim=zipfile internals.
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "a.zip")
+            payload = _macho(ARM64)
+            _write_zip(path, "cv4pve-vdi", payload)
+            with open(path, "rb") as fh:
+                raw = bytearray(fh.read())
+            at = raw.index(payload)
+            raw[at] ^= 0xFF
+            with open(path, "wb") as fh:
+                fh.write(raw)
+            with self.assertRaises(sync.SyncError) as caught:
+                sync._extract_binary(path, work, machine="arm64")
+            self.assertIn("corrupt member", str(caught.exception))
+
+    def test_non_macho_payload_is_refused(self):
+        # Value: protects=the Mach-O magic check, so a shell script or a text
+        # file named cv4pve-vdi is not installed; fails_when=only cputype is
+        # checked; why_new=every fixture was a well-formed Mach-O header;
+        # seam=real zip with a script payload; no_claim=code signatures.
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "a.zip")
+            _write_zip(path, "cv4pve-vdi", b"#!/bin/sh\necho hi\n")
+            with self.assertRaises(sync.SyncError) as caught:
+                sync._extract_binary(path, work, machine="arm64")
+            self.assertIn("not a 64-bit Mach-O", str(caught.exception))
+
 
 class MainTests(unittest.TestCase):
     # Value: protects=the update path writes the lock and README only after a
@@ -229,6 +283,8 @@ class MainTests(unittest.TestCase):
         self.assertEqual(lock["tag"], "1.8.1")
         self.assertEqual(lock["asset_sha256"], "a" * 64)
         self.rebuild.assert_called_once()
+        self.assertEqual(os.path.basename(self.rebuild.call_args.args[0]),
+                         "cv4pve-vdi")
         self.assertEqual(self.rebuild.call_args.args[1], "1.8.1")
         with open(self.readme, encoding="utf-8") as fh:
             self.assertIn("- cv4pve-vdi 1.8.1,", fh.read())
@@ -413,12 +469,21 @@ class MainTests(unittest.TestCase):
             self.assertEqual(fh.read(), original_readme)
 
     def test_check_writes_nothing(self):
+        with open(self.version, "w", encoding="utf-8") as fh:
+            fh.write("1.8.0\n")
+        with open(self.readme, encoding="utf-8") as fh:
+            readme_before = fh.read()
         with mock.patch.object(sync, "_download") as download:
             code, out, _err = self._run(["--check"])
         self.assertEqual(code, 0)
         download.assert_not_called()
+        self.rebuild.assert_not_called()
         self.assertIn("upstream: 1.8.1 available", out)
         self.assertFalse(os.path.exists(self.lock))
+        with open(self.readme, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), readme_before)
+        with open(self.version, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "1.8.0")
 
     def test_already_current_does_not_download(self):
         with open(self.lock, "w", encoding="utf-8") as fh:
@@ -527,6 +592,49 @@ class RebuildTests(unittest.TestCase):
             sync.rebuild("/tmp/cv4pve-vdi", "1.8.1")
         self.assertIn("icon is missing", str(caught.exception))
 
+    def test_rebuild_reports_the_builder_failure(self):
+        # Value: protects=the one error line from a failed install; fails_when=
+        # the non-zero exit is ignored or its output is dropped; why_new=the
+        # success path was the only tested branch; seam=subprocess.run mocked
+        # with a failing child; no_claim=make_vdi_app.py's own messages.
+        proc = mock.Mock(returncode=1, stdout="", stderr="icon boom\n")
+        with mock.patch.object(sync.subprocess, "run", return_value=proc), \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.rebuild("/tmp/cv4pve-vdi", "1.8.1")
+        self.assertEqual(str(caught.exception), "icon boom")
+
+    def test_rebuild_failure_without_output_names_the_exit(self):
+        proc = mock.Mock(returncode=3, stdout="", stderr="")
+        with mock.patch.object(sync.subprocess, "run", return_value=proc), \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.rebuild("/tmp/cv4pve-vdi", "1.8.1")
+        self.assertIn("exited 3", str(caught.exception))
+
+    def test_rebuild_timeout_is_one_error(self):
+        # Value: protects=the sync from hanging forever on a stuck codesign or
+        # iconutil; fails_when=the child runs with no timeout; why_new=no
+        # failure path of the subprocess was tested; seam=subprocess.run
+        # raising TimeoutExpired; no_claim=the builder's own timing.
+        with mock.patch.object(sync.subprocess, "run",
+                               side_effect=sync.subprocess.TimeoutExpired(
+                                   "x", 900)), \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.rebuild("/tmp/cv4pve-vdi", "1.8.1")
+        self.assertIn("15 minutes", str(caught.exception))
+
+    def test_rebuild_forwards_success_warnings(self):
+        # Value: protects=the builder's warnings on the success path, such as a
+        # quarantined binary whose first launch will be blocked; fails_when=
+        # stderr is read only on failure; why_new=the success path discarded
+        # the child's output; seam=subprocess.run mocked, stderr captured;
+        # no_claim=which warnings the builder emits.
+        proc = mock.Mock(returncode=0, stdout="", stderr="warning: quarantined\n")
+        err = io.StringIO()
+        with mock.patch.object(sync.subprocess, "run", return_value=proc), \
+                contextlib.redirect_stderr(err):
+            sync.rebuild("/tmp/cv4pve-vdi", "1.8.1")
+        self.assertIn("warning: quarantined", err.getvalue())
+
 
 class DownloadTests(unittest.TestCase):
     # Value: protects=the digest returned is the SHA-256 of the bytes actually
@@ -537,7 +645,7 @@ class DownloadTests(unittest.TestCase):
     # behavior, which urllib owns.
 
     def test_returns_sha256_of_written_bytes(self):
-        data = b"cv4pve" * 1000
+        data = b"cv4pve" * 500000
         with tempfile.TemporaryDirectory() as work:
             src = os.path.join(work, "src.bin")
             with open(src, "wb") as fh:
@@ -600,6 +708,66 @@ class InstalledAppTests(unittest.TestCase):
                 fh.write(b"not a plist")
             with mock.patch.object(sync, "INSTALLED_PLIST", path):
                 self.assertIsNone(sync.installed_tag())
+
+
+class ReadmeTests(unittest.TestCase):
+    # Value: protects=the prose pin from being silently left behind when the
+    # bullet is reworded or duplicated; fails_when=the one-bullet guard is
+    # dropped and sub() updates zero or several lines; why_new=only the happy
+    # path ran through main(); seam=a real temp README with README patched;
+    # no_claim=the rest of the README's content.
+
+    def test_missing_bullet_is_one_error(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "README.md")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("# x\n\nno requirement bullet\n")
+            with mock.patch.object(sync, "README", path), \
+                    self.assertRaises(sync.SyncError) as caught:
+                sync.update_readme("1.8.1")
+            self.assertIn("missing or duplicated", str(caught.exception))
+
+    def test_duplicated_bullet_is_one_error(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "README.md")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("- cv4pve-vdi 1.8.0, a\n- cv4pve-vdi 1.8.0, b\n")
+            with mock.patch.object(sync, "README", path), \
+                    self.assertRaises(sync.SyncError) as caught:
+                sync.update_readme("1.8.1")
+            self.assertIn("missing or duplicated", str(caught.exception))
+
+
+class MachineTests(unittest.TestCase):
+    # Value: protects=an Apple Silicon Mac whose Python runs under Rosetta from
+    # installing the Intel build; fails_when=platform.machine() is used directly
+    # and reports x86_64; why_new=the override was added without a test; seam=
+    # platform.machine and subprocess.run patched; no_claim=sysctl on real
+    # hardware.
+
+    def test_rosetta_reports_the_native_arch(self):
+        proc = mock.Mock(returncode=0, stdout="1\n")
+        with mock.patch.object(sync.platform, "machine",
+                               return_value="x86_64"), \
+                mock.patch.object(sync.sys, "platform", "darwin"), \
+                mock.patch.object(sync.subprocess, "run", return_value=proc):
+            self.assertEqual(sync._machine(), "arm64")
+
+    def test_intel_mac_stays_x64(self):
+        proc = mock.Mock(returncode=1, stdout="")
+        with mock.patch.object(sync.platform, "machine",
+                               return_value="x86_64"), \
+                mock.patch.object(sync.sys, "platform", "darwin"), \
+                mock.patch.object(sync.subprocess, "run", return_value=proc):
+            self.assertEqual(sync._machine(), "x86_64")
+
+    def test_missing_sysctl_keeps_the_reported_arch(self):
+        with mock.patch.object(sync.platform, "machine",
+                               return_value="x86_64"), \
+                mock.patch.object(sync.sys, "platform", "darwin"), \
+                mock.patch.object(sync.subprocess, "run",
+                                  side_effect=OSError("no sysctl")):
+            self.assertEqual(sync._machine(), "x86_64")
 
 
 class DefaultVersionTests(unittest.TestCase):
@@ -691,6 +859,17 @@ class RepoStateTests(unittest.TestCase):
         with open(sync.LOCK, encoding="utf-8") as fh:
             tag = json.load(fh)["tag"]
         self.assertEqual(version, tag)
+
+    def test_the_cli_default_follows_the_lock(self):
+        # Value: protects=the value the CLI actually uses, which is bound at
+        # import rather than resolved at call time; fails_when=DEFAULT_VERSION
+        # is re-hardcoded while the lock moves on; why_new=the helper was
+        # tested directly but never the constant the parser reads; seam=the
+        # real lock and the module constant; no_claim=the built plist, covered
+        # by the bundle tests.
+        with open(sync.LOCK, encoding="utf-8") as fh:
+            tag = json.load(fh)["tag"]
+        self.assertEqual(mva.DEFAULT_VERSION, tag)
 
 
 if __name__ == "__main__":

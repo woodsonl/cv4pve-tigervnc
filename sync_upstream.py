@@ -159,25 +159,9 @@ def read_lock():
 
 
 def write_lock(data):
-    """Publish the lock atomically, with a unique temp name and a flush.
-
-    A fixed "<lock>.tmp" lets two concurrent syncs interleave writes on the
-    same path, and an unflushed rename can publish a zero-length file that
-    read_lock() then refuses forever.
-    """
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(LOCK) or HERE,
-                               prefix="upstream.lock.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, LOCK)
-    except OSError as exc:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise SyncError(f"cannot write {os.path.basename(LOCK)}: {exc}")
+    """Publish the lock as JSON, atomically."""
+    _replace_text(LOCK, json.dumps(data, indent=2, sort_keys=True) + "\n",
+                  "upstream.lock")
 
 
 def _replace_text(path, text, what):
