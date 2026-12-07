@@ -327,12 +327,16 @@ class MainTests(unittest.TestCase):
             mock.patch.object(sync, "installed_tag", return_value=None),
             mock.patch.object(sync, "_installed_binary_ok",
                               return_value=True),
+            # The fixture assets name only the arm64 build; pinning the
+            # machine keeps every MainTest hermetic on x86_64 CI runners.
+            mock.patch.object(sync.platform, "machine",
+                              return_value="arm64"),
             mock.patch.object(sync, "rebuild"),
         ]
         started = [patcher.start() for patcher in self.patches]
         self.rebuild = started[-1]
-        self.binary_ok = started[-2]
-        self.installed = started[-3]
+        self.binary_ok = started[-3]
+        self.installed = started[-4]
         self.addCleanup(lambda: [p.stop() for p in self.patches])
 
     def _download_writing(self, digest, cputype=ARM64):
