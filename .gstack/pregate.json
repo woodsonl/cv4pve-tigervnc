@@ -8,6 +8,12 @@
     "make_vdi_app.py": [
       "test_make_vdi_app.py"
     ],
+    "rel/out/cv4pve-vdi.app/Contents/Info.plist": [],
+    "rel/out/cv4pve-vdi.app/Contents/MacOS/cv4pve-vdi": [],
+    "rel/out/cv4pve-vdi.app/Contents/_CodeSignature/CodeDirectory": [],
+    "rel/out/cv4pve-vdi.app/Contents/_CodeSignature/CodeRequirements": [],
+    "rel/out/cv4pve-vdi.app/Contents/_CodeSignature/CodeResources": [],
+    "rel/out/cv4pve-vdi.app/Contents/_CodeSignature/CodeSignature": [],
     "ruff.toml": [
       "test_cv4pve_tigervnc_wrapper.py"
     ],
@@ -24,6 +30,10 @@
       "test_cv4pve_tigervnc_wrapper.py",
       "make_vdi_app.py",
       "test_make_vdi_app.py",
+      "sync_upstream.py",
+      "test_sync_upstream.py",
+      "icon.svg",
+      "upstream.lock.json",
       "ruff.toml",
       ".github"
     ]
@@ -36,6 +46,14 @@
       ],
       "reason": "the .vv fixture template's password= placeholder line only (pattern-anchored); a real credential pasted into this file must still fail",
       "pattern": "\\{password\\}"
+    },
+    {
+      "finding": "pii.email",
+      "paths": [
+        "test_sync_upstream.py"
+      ],
+      "reason": "URL userinfo fixtures (user@github.com) for the download URL and redirect validation tests only (pattern-anchored); no real address",
+      "pattern": "user@github\\.com"
     }
   ]
 }
