@@ -1,21 +1,25 @@
 """Tests for sync_upstream.py (the wrapped app's upstream sync).
 
 Value: protects=the bundle is built from the release the lock names, with the
-repo icon, and a download cannot replace a pinned tag silently; fails_when=the
-wrong macOS asset is chosen, a re-published tag is accepted, a bad zip or
-wrong-arch Mach-O is installed, --check writes, a rebuild drops the icon, or
-the wrapper's default version stops following the lock; why_new=upstream
-updates were a manual download with no record of what was installed; seam=the GitHub response, the download and the
-builder are mocked, while the zip, the Mach-O check, the lock and the README
-edit run on the real filesystem in a temp dir; no_claim=GitHub's availability,
-the upstream zip's internal layout beyond one cv4pve-vdi executable, or that
-the built app launches.
+repo icon, and a download cannot replace a pinned tag silently or downgrade an
+installed app; fails_when=the wrong macOS asset is chosen, a re-published tag is
+accepted, a newer app is replaced by an older release, a missing install is
+reported as current, a bad zip or wrong-arch Mach-O is installed, --check
+writes, a rebuild drops the icon, or the wrapper's default version stops
+following the lock; why_new=upstream updates were a manual download with no
+record of what was installed; seam=the GitHub response, the installed bundle
+and the builder are mocked, while _download, the zip, the Mach-O check, the
+lock and the README edit run on the real filesystem in a temp dir; no_claim=
+GitHub's availability, the upstream zip's internal layout beyond one
+cv4pve-vdi executable, or that the built app launches.
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
+import plistlib
 import struct
 import tempfile
 import unittest
@@ -66,6 +70,32 @@ class AssetTests(unittest.TestCase):
             sync.pick_asset({}, machine="arm64")
         self.assertIn("cv4pve-vdi-osx-arm64.zip", str(caught.exception))
 
+    def test_untrusted_asset_url_is_refused(self):
+        # Value: protects=the release JSON from steering the download at a
+        # local file, a cleartext host, or an arbitrary server; fails_when=the
+        # scheme/host check is dropped or only the scheme is checked; why_new=
+        # the URL was treated as trusted because it came from GitHub; seam=the
+        # URL string only, no network; no_claim=redirect handling below urllib.
+        for url in ("file:///etc/passwd",
+                    "http://github.com/Corsinvest/cv4pve-vdi/a.zip",
+                    "https://evil.example/a.zip",
+                    "https://github.com.evil.example/a.zip"):
+            with self.subTest(url=url), \
+                    self.assertRaises(sync.SyncError) as caught:
+                sync._check_asset_url(url)
+            self.assertIn("untrusted download URL", str(caught.exception))
+
+    def test_github_asset_urls_are_allowed(self):
+        # Value: protects=the two hosts GitHub actually serves a release asset
+        # from, so the trust check cannot be satisfied by refusing everything;
+        # fails_when=the allowlist is wrong or the scheme comparison is
+        # case-sensitive; why_new=the refusal needs its permissive side pinned;
+        # seam=URL strings only; no_claim=DNS or redirect behavior.
+        sync._check_asset_url("https://github.com/Corsinvest/cv4pve-vdi/"
+                              "releases/download/v1.8.1/a.zip")
+        sync._check_asset_url(
+            "https://objects.githubusercontent.com/github-production/a.zip")
+
     def test_non_object_release_response_is_one_error(self):
         # Value: protects=the one error-line contract when the API answers
         # with valid JSON that is not an object (a proxy error page, a rate
@@ -77,6 +107,33 @@ class AssetTests(unittest.TestCase):
                 self.assertRaises(sync.SyncError) as caught:
             sync.latest_release()
         self.assertIn("not a JSON object", str(caught.exception))
+
+    def test_malformed_assets_are_one_error(self):
+        # Value: protects=the one error-line contract for a release object
+        # whose nested fields have the wrong shape; fails_when=the comprehension
+        # runs on a string, a list of strings, or null and raises
+        # AttributeError/TypeError, which main() does not catch; why_new=only
+        # the top-level response object was type-checked; seam=_get_json
+        # patched with each shape; no_claim=GitHub's real error shapes.
+        for assets in ("oops", ["str"], None, {}):
+            data = {"tag_name": "v1.8.1", "assets": assets}
+            with self.subTest(assets=assets), \
+                    mock.patch.object(sync, "_get_json", return_value=data), \
+                    self.assertRaises(sync.SyncError):
+                sync.latest_release()
+
+    def test_non_numeric_tag_is_one_error(self):
+        # Value: protects=the README rewrite and the plist from a prerelease or
+        # four-part tag that cannot be compared or rendered; fails_when=the tag
+        # is accepted as-is; why_new=only the asset names were validated;
+        # seam=_get_json patched; no_claim=upstream's future tagging.
+        data = {"tag_name": "v1.9.0-rc1", "assets": [
+            {"name": "cv4pve-vdi-osx-arm64.zip",
+             "browser_download_url": "https://github.com/a.zip"}]}
+        with mock.patch.object(sync, "_get_json", return_value=data), \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.latest_release()
+        self.assertIn("dot-separated integers", str(caught.exception))
 
 
 class ExtractTests(unittest.TestCase):
@@ -126,19 +183,25 @@ class MainTests(unittest.TestCase):
         self.addCleanup(self.work.cleanup)
         self.lock = os.path.join(self.work.name, "upstream.lock.json")
         self.readme = os.path.join(self.work.name, "README.md")
+        self.version = os.path.join(self.work.name, "VERSION")
         with open(self.readme, "w", encoding="utf-8") as fh:
             fh.write("# x\n\n- cv4pve-vdi 1.8.0, the release whose `.vv` "
                      "writer this matches.\n")
-        self.assets = {"cv4pve-vdi-osx-arm64.zip": "https://example/a.zip"}
+        self.assets = {"cv4pve-vdi-osx-arm64.zip":
+                       "https://github.com/Corsinvest/cv4pve-vdi/"
+                       "releases/download/v1.8.1/cv4pve-vdi-osx-arm64.zip"}
         self.patches = [
             mock.patch.object(sync, "LOCK", self.lock),
             mock.patch.object(sync, "README", self.readme),
+            mock.patch.object(sync, "VERSION_FILE", self.version),
             mock.patch.object(sync, "latest_release",
                               return_value=("1.8.1", self.assets)),
+            mock.patch.object(sync, "installed_tag", return_value=None),
             mock.patch.object(sync, "rebuild"),
         ]
         started = [patcher.start() for patcher in self.patches]
         self.rebuild = started[-1]
+        self.installed = started[-2]
         self.addCleanup(lambda: [p.stop() for p in self.patches])
 
     def _download_writing(self, digest, cputype=ARM64):
@@ -169,11 +232,107 @@ class MainTests(unittest.TestCase):
         self.assertEqual(self.rebuild.call_args.args[1], "1.8.1")
         with open(self.readme, encoding="utf-8") as fh:
             self.assertIn("- cv4pve-vdi 1.8.1,", fh.read())
+        with open(self.version, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "1.8.1")
         self.assertIn("updated to 1.8.1", out)
+
+    def test_upgrade_from_an_older_lock(self):
+        # Value: protects=the common upgrade path, where the lock and README
+        # already name an older release; fails_when="lock present" is treated
+        # like "current" or the lock cannot be replaced over the old one;
+        # why_new=the only install-path test started with no lock at all;
+        # seam=an older lock and bullet, the rest mocked; no_claim=the
+        # installer's /Applications behavior.
+        with open(self.lock, "w", encoding="utf-8") as fh:
+            json.dump({"tag": "1.8.0",
+                       "asset": "cv4pve-vdi-osx-arm64.zip",
+                       "asset_sha256": "a" * 64}, fh)
+        with mock.patch.object(sync, "_download",
+                               side_effect=self._download_writing("a" * 64)), \
+                mock.patch.object(sync.platform, "machine",
+                                  return_value="arm64"):
+            code, _out, err = self._run([])
+        self.assertEqual(code, 0, err)
+        self.rebuild.assert_called_once()
+        with open(self.lock, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["tag"], "1.8.1")
+        with open(self.readme, encoding="utf-8") as fh:
+            self.assertIn("- cv4pve-vdi 1.8.1,", fh.read())
+
+    def test_download_failure_records_nothing(self):
+        # Value: protects=the state after a download aborts mid-update;
+        # fails_when=any record is written before the payload is complete;
+        # why_new=only a metadata failure was driven through main();
+        # seam=_download raises after latest_release succeeds; no_claim=the
+        # network's own error text.
+        with mock.patch.object(sync, "_download",
+                               side_effect=sync.SyncError("truncated")):
+            code, _out, err = self._run([])
+        self.assertEqual(code, 2)
+        self.assertIn("error: truncated", err)
+        self.assertFalse(os.path.exists(self.lock))
+        self.assertFalse(os.path.exists(self.version))
+        self.rebuild.assert_not_called()
+
+    def test_extract_failure_records_nothing(self):
+        # Value: protects=the state after a payload is not a valid zip;
+        # fails_when=the lock or README are written before extraction proves
+        # the payload; why_new=extraction was only tested in isolation;
+        # seam=_download writes non-zip bytes; no_claim=zipfile internals.
+        def fake(url, dest):
+            with open(dest, "wb") as fh:
+                fh.write(b"not a zip")
+            return "a" * 64
+        with mock.patch.object(sync, "_download", side_effect=fake):
+            code, _out, err = self._run([])
+        self.assertEqual(code, 2)
+        self.assertIn("not a zip", err)
+        self.assertFalse(os.path.exists(self.lock))
+        self.rebuild.assert_not_called()
+
+    def test_readme_failure_still_records_the_installed_release(self):
+        # Value: protects=the lock and VERSION naming the release that is
+        # actually installed when the README rewrite fails; fails_when=the
+        # README is written before the lock, leaving the app ahead of the
+        # record; why_new=the record order was README then lock;
+        # seam=README patched to a path that cannot be read; no_claim=
+        # the next run's reconcile, covered by test_already_current.
+        with mock.patch.object(sync, "README", "/nonexistent/README.md"), \
+                mock.patch.object(sync, "_download",
+                                  side_effect=self._download_writing("a" * 64)), \
+                mock.patch.object(sync.platform, "machine",
+                                  return_value="arm64"):
+            code, _out, err = self._run([])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read README.md", err)
+        with open(self.lock, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["tag"], "1.8.1")
+        with open(self.version, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "1.8.1")
+
+    def test_lock_failure_does_not_advance_the_readme(self):
+        # Value: protects=the README from naming a release the lock never
+        # recorded; fails_when=the README is written before the lock, so a lock
+        # failure leaves the two disagreeing; why_new=the record order was
+        # README then lock; seam=write_lock patched to raise; no_claim=disk
+        # error text.
+        with mock.patch.object(sync, "write_lock",
+                               side_effect=sync.SyncError("disk full")), \
+                mock.patch.object(sync, "_download",
+                                  side_effect=self._download_writing("a" * 64)), \
+                mock.patch.object(sync.platform, "machine",
+                                  return_value="arm64"):
+            code, _out, err = self._run([])
+        self.assertEqual(code, 2)
+        self.assertIn("error: disk full", err)
+        with open(self.readme, encoding="utf-8") as fh:
+            self.assertIn("- cv4pve-vdi 1.8.0,", fh.read())
 
     def test_republished_tag_with_a_new_digest_is_refused(self):
         with open(self.lock, "w", encoding="utf-8") as fh:
-            json.dump({"tag": "1.8.1", "asset_sha256": "b" * 64}, fh)
+            json.dump({"tag": "1.8.1",
+                       "asset": "cv4pve-vdi-osx-arm64.zip",
+                       "asset_sha256": "b" * 64}, fh)
         with mock.patch.object(sync, "_download",
                                side_effect=self._download_writing("a" * 64)), \
                 mock.patch.object(sync.platform, "machine",
@@ -184,6 +343,52 @@ class MainTests(unittest.TestCase):
         self.rebuild.assert_not_called()
         with open(self.lock, encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)["asset_sha256"], "b" * 64)
+
+    def test_a_different_asset_is_not_a_republished_tag(self):
+        # Value: protects=an architecture change from being reported as a
+        # re-published tag, which would wrongly blame upstream and block the
+        # new machine's install; fails_when=the digest is compared without
+        # checking that it belongs to the same asset; why_new=the lock stores
+        # one asset but the digest check ignored which one; seam=lock names the
+        # x64 asset, this run picks arm64; no_claim=multi-arch lock layout.
+        with open(self.lock, "w", encoding="utf-8") as fh:
+            json.dump({"tag": "1.8.1", "asset": "cv4pve-vdi-osx-x64.zip",
+                       "asset_sha256": "b" * 64}, fh)
+        with mock.patch.object(sync, "_download",
+                               side_effect=self._download_writing("a" * 64)), \
+                mock.patch.object(sync.platform, "machine",
+                                  return_value="arm64"):
+            code, _out, err = self._run(["--force"])
+        self.assertEqual(code, 0, err)
+        self.rebuild.assert_called_once()
+        with open(self.lock, encoding="utf-8") as fh:
+            lock = json.load(fh)
+        self.assertEqual(lock["asset"], "cv4pve-vdi-osx-arm64.zip")
+
+    def test_tag_only_lock_needs_force_to_reinstall(self):
+        # Value: protects=a lock that names the tag without a digest from
+        # silently accepting re-published bytes when the app must be
+        # reinstalled; fails_when=the missing digest is treated as "no
+        # comparison needed"; why_new=a tag-only lock is a valid earlier
+        # state; seam=lock has no asset_sha256, download mocked; no_claim=
+        # GitHub's re-publish behavior.
+        with open(self.lock, "w", encoding="utf-8") as fh:
+            json.dump({"tag": "1.8.1", "asset": "cv4pve-vdi-osx-arm64.zip"}, fh)
+        with mock.patch.object(sync, "_download",
+                               side_effect=self._download_writing("a" * 64)), \
+                mock.patch.object(sync.platform, "machine",
+                                  return_value="arm64"):
+            code, _out, err = self._run([])
+        self.assertEqual(code, 2)
+        self.assertIn("without a digest", err)
+        self.rebuild.assert_not_called()
+        with mock.patch.object(sync, "_download",
+                               side_effect=self._download_writing("a" * 64)), \
+                mock.patch.object(sync.platform, "machine",
+                                  return_value="arm64"):
+            code, _out, err = self._run(["--force"])
+        self.assertEqual(code, 0, err)
+        self.rebuild.assert_called_once()
 
     def test_failed_rebuild_records_nothing(self):
         # Value: protects=the lock and README staying on the release that is
@@ -218,12 +423,73 @@ class MainTests(unittest.TestCase):
     def test_already_current_does_not_download(self):
         with open(self.lock, "w", encoding="utf-8") as fh:
             json.dump({"tag": "1.8.1", "asset_sha256": "a" * 64}, fh)
+        self.installed.return_value = "1.8.1"
         with mock.patch.object(sync, "_download") as download:
             code, out, _err = self._run([])
         self.assertEqual(code, 0)
         download.assert_not_called()
         self.assertIn("already at 1.8.1", out)
         self.rebuild.assert_not_called()
+
+    def test_lock_without_an_installed_app_still_installs(self):
+        # Value: protects=the documented first run on a fresh clone and the
+        # recovery after someone deletes the app; fails_when=the skip trusts the
+        # committed lock alone, so nothing is downloaded or installed and the
+        # command exits 0 claiming it is up to date; why_new=the lock is
+        # committed at the latest tag, which made the skip a silent no-op;
+        # seam=lock present, installed_tag reports no bundle, rebuild mocked;
+        # no_claim=the installer's /Applications behavior.
+        with open(self.lock, "w", encoding="utf-8") as fh:
+            json.dump({"tag": "1.8.1", "asset": "cv4pve-vdi-osx-arm64.zip",
+                       "asset_sha256": "a" * 64}, fh)
+        with mock.patch.object(sync, "_download",
+                               side_effect=self._download_writing("a" * 64)), \
+                mock.patch.object(sync.platform, "machine",
+                                  return_value="arm64"):
+            code, out, _err = self._run([])
+        self.assertEqual(code, 0)
+        self.rebuild.assert_called_once()
+        self.assertIn("updated to 1.8.1", out)
+
+    def test_older_latest_is_refused_as_a_downgrade(self):
+        # Value: protects=the installed app from a hotfix published after a
+        # newer release, because /releases/latest is ordered by creation time
+        # rather than version; fails_when=the tag comparison is exact-match
+        # only, so an older tag is downloaded and recorded as an update;
+        # why_new=the update check never compared versions; seam=latest_release
+        # mocked at an older tag, rebuild and download mocked; no_claim=GitHub's
+        # make_latest flag.
+        with open(self.lock, "w", encoding="utf-8") as fh:
+            json.dump({"tag": "1.8.1"}, fh)
+        with mock.patch.object(sync, "latest_release",
+                               return_value=("1.8.0", self.assets)), \
+                mock.patch.object(sync, "_download") as download:
+            code, _out, err = self._run([])
+        self.assertEqual(code, 2)
+        self.assertIn("older than the wrapped", err)
+        download.assert_not_called()
+        self.rebuild.assert_not_called()
+
+    def test_check_calls_a_missing_install_available(self):
+        # Value: protects=--check from reporting "current" when the lock names
+        # the latest tag but the bundle is gone; fails_when=the state is derived
+        # from the lock alone; why_new=the same lock-only comparison made the
+        # install a no-op; seam=lock and installed_tag patched, no network;
+        # no_claim=the plist's own contents.
+        with open(self.lock, "w", encoding="utf-8") as fh:
+            json.dump({"tag": "1.8.1"}, fh)
+        code, out, _err = self._run(["--check"])
+        self.assertEqual(code, 0)
+        self.assertIn("available", out)
+        self.assertIn("installed nothing", out)
+
+    def test_check_reports_current_when_lock_and_app_agree(self):
+        with open(self.lock, "w", encoding="utf-8") as fh:
+            json.dump({"tag": "1.8.1"}, fh)
+        self.installed.return_value = "1.8.1"
+        code, out, _err = self._run(["--check"])
+        self.assertEqual(code, 0)
+        self.assertIn("current", out)
 
     def test_network_failure_is_one_error_line(self):
         with mock.patch.object(sync, "latest_release",
@@ -262,6 +528,80 @@ class RebuildTests(unittest.TestCase):
         self.assertIn("icon is missing", str(caught.exception))
 
 
+class DownloadTests(unittest.TestCase):
+    # Value: protects=the digest returned is the SHA-256 of the bytes actually
+    # written to disk; fails_when=the hasher is fed different bytes than the
+    # file, or the chunk loop writes without hashing; why_new=every update test
+    # mocked _download, so the real hashing path had no test; seam=a file://
+    # URL through urllib and a real destination file; no_claim=HTTP transport
+    # behavior, which urllib owns.
+
+    def test_returns_sha256_of_written_bytes(self):
+        data = b"cv4pve" * 1000
+        with tempfile.TemporaryDirectory() as work:
+            src = os.path.join(work, "src.bin")
+            with open(src, "wb") as fh:
+                fh.write(data)
+            dest = os.path.join(work, "dest.bin")
+            digest = sync._download("file://" + src, dest)
+            self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), data)
+
+
+class LockTests(unittest.TestCase):
+    # Value: protects=a missing lock meaning "nothing wrapped yet" while a
+    # corrupt one is reported as an error instead of silently treated as empty;
+    # fails_when=FileNotFoundError is caught too broadly or a JSON error is
+    # swallowed; why_new=read_lock was only exercised through main(), which
+    # never wrote a corrupt lock; seam=temp files with LOCK patched;
+    # no_claim=filesystem permissions.
+
+    def test_missing_lock_is_empty(self):
+        with tempfile.TemporaryDirectory() as work, \
+                mock.patch.object(sync, "LOCK",
+                                  os.path.join(work, "lock.json")):
+            self.assertEqual(sync.read_lock(), {})
+
+    def test_corrupt_lock_is_one_error(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "lock.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{not json")
+            with mock.patch.object(sync, "LOCK", path), \
+                    self.assertRaises(sync.SyncError) as caught:
+                sync.read_lock()
+            self.assertIn("cannot read lock.json", str(caught.exception))
+
+
+class InstalledAppTests(unittest.TestCase):
+    # Value: protects=the skip decision from trusting a committed lock when no
+    # app is installed; fails_when=the plist read raises, a missing bundle is
+    # reported as a version, or the key is ignored; why_new=the lock was the
+    # only input to "already current"; seam=real plist files in a temp dir with
+    # INSTALLED_PLIST patched; no_claim=codesign or LaunchServices.
+
+    def test_reads_the_short_version(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "Info.plist")
+            with open(path, "wb") as fh:
+                plistlib.dump({"CFBundleShortVersionString": "1.8.1"}, fh)
+            with mock.patch.object(sync, "INSTALLED_PLIST", path):
+                self.assertEqual(sync.installed_tag(), "1.8.1")
+
+    def test_missing_bundle_is_none(self):
+        with mock.patch.object(sync, "INSTALLED_PLIST", "/nonexistent/x.plist"):
+            self.assertIsNone(sync.installed_tag())
+
+    def test_corrupt_plist_is_none(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "Info.plist")
+            with open(path, "wb") as fh:
+                fh.write(b"not a plist")
+            with mock.patch.object(sync, "INSTALLED_PLIST", path):
+                self.assertIsNone(sync.installed_tag())
+
+
 class DefaultVersionTests(unittest.TestCase):
     # Value: protects=the bundle's Finder version follows the release the lock
     # names, with VERSION as the fallback before the first sync;
@@ -291,6 +631,34 @@ class DefaultVersionTests(unittest.TestCase):
                                    os.path.join(work, "make_vdi_app.py")):
                 self.assertEqual(mva._default_version(), "1.0.0")
 
+    def test_unreadable_version_is_a_sentinel_not_an_import_crash(self):
+        # Value: protects=a copied-around make_vdi_app.py from failing at
+        # import when VERSION is absent; fails_when=the VERSION open is
+        # unguarded, so FileNotFoundError kills even --help; why_new=the read
+        # moved out of a literal; seam=an empty temp dir as __file__'s
+        # directory; no_claim=the sentinel's rendering in a plist.
+        with tempfile.TemporaryDirectory() as work, \
+                mock.patch.object(mva, "__file__",
+                                  os.path.join(work, "make_vdi_app.py")):
+            self.assertEqual(mva._default_version(), "0.0.0")
+
+    def test_an_invalid_lock_tag_falls_back(self):
+        # Value: protects=the plist from a hand-edited lock tag macOS cannot
+        # read; fails_when=any non-empty lock string is returned, so a later
+        # --version check fails on a flag the caller never passed; why_new=the
+        # lock is user-editable; seam=temp lock with a bad tag; no_claim=
+        # plistlib's own validation.
+        with tempfile.TemporaryDirectory() as work:
+            with open(os.path.join(work, "upstream.lock.json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump({"tag": "v1.8.1-beta"}, fh)
+            with open(os.path.join(work, "VERSION"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("1.0.0\n")
+            with mock.patch.object(mva, "__file__",
+                                   os.path.join(work, "make_vdi_app.py")):
+                self.assertEqual(mva._default_version(), "1.0.0")
+
 
 class RepoStateTests(unittest.TestCase):
     # Value: protects=the README's requirement bullet names the release the
@@ -311,6 +679,18 @@ class RepoStateTests(unittest.TestCase):
         with open(sync.ICON, encoding="utf-8") as fh:
             head = fh.read(200).lstrip()
         self.assertTrue(head.startswith("<svg"), head[:40])
+
+    def test_version_matches_the_lock(self):
+        # Value: protects=the repo's release number from drifting behind the
+        # wrapped release when a sync bumps only the lock; fails_when=VERSION is
+        # edited or a sync forgets it; why_new=VERSION and the lock carry the
+        # same number with nothing tying them together; seam=the real files;
+        # no_claim=which one wins when they differ, since the lock does.
+        with open(sync.VERSION_FILE, encoding="utf-8") as fh:
+            version = fh.read().strip()
+        with open(sync.LOCK, encoding="utf-8") as fh:
+            tag = json.load(fh)["tag"]
+        self.assertEqual(version, tag)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ import contextlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import stat
 import struct
@@ -40,12 +41,17 @@ BUNDLE_ID = "se.corsinvest.cv4pve-vdi"
 # Where --install puts the bundle. Named so main() can tell that --out already
 # pointed here, rather than hardcoding the path in two places.
 INSTALL_ROOT = "/Applications"
-# The version the wrapped binary reports in its own window title; kept in
-# the plist only for Finder/Get Info display. The upstream sync records the
-# release it installed in upstream.lock.json, so the plist cannot drift from
-# the binary that is actually in the bundle. VERSION is the fallback before
-# the first sync and the repo's own release number.
+_VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+){1,2}$")
+
+
 def _default_version():
+    """The release the lock names, falling back to the repo's VERSION.
+
+    Both files are optional context for a copied-around script, so a missing
+    or unreadable one is not an import error. A lock tag macOS could not read
+    back is ignored rather than handed to the plist, which would fail later
+    with a message about a flag the caller never passed.
+    """
     here = os.path.dirname(os.path.abspath(__file__))
     try:
         with open(os.path.join(here, "upstream.lock.json"),
@@ -53,12 +59,19 @@ def _default_version():
             tag = json.load(fh).get("tag")
     except (OSError, ValueError):
         tag = None
-    if isinstance(tag, str) and tag:
+    if isinstance(tag, str) and _VERSION_RE.match(tag):
         return tag
-    with open(os.path.join(here, "VERSION"), encoding="utf-8") as fh:
-        return fh.read().strip()
+    try:
+        with open(os.path.join(here, "VERSION"), encoding="utf-8") as fh:
+            version = fh.read().strip()
+    except OSError:
+        return "0.0.0"
+    return version if _VERSION_RE.match(version) else "0.0.0"
 
 
+# Kept for the CLI default and callers that want the resolved value; the
+# builder takes it as an argument so a sync that rewrites the lock is not
+# masked by a value frozen at import.
 DEFAULT_VERSION = _default_version()
 
 # Transient names used while swapping a bundle into place. Every one of them
@@ -730,10 +743,12 @@ def build_icns(icon_src, workdir):
     return out
 
 
-def build_bundle(binary, out_dir, icon_src=None, version=DEFAULT_VERSION):
+def build_bundle(binary, out_dir, icon_src=None, version=None):
     """Create <out_dir>/cv4pve-vdi.app around the given binary.
 
     Returns the bundle path. An existing bundle at that path is replaced.
+    The version is resolved at call time, not bound as a def-time default, so
+    a lock rewritten by a sync is visible to the next build.
 
     The bundle is assembled in a scratch directory beside the target and
     renamed into place, so a failure (a bad icon, an interrupt, a full disk)
@@ -750,6 +765,8 @@ def build_bundle(binary, out_dir, icon_src=None, version=DEFAULT_VERSION):
     # recovery that would have put it back.
     os.makedirs(out_dir, exist_ok=True)
     bundle = os.path.join(out_dir, APP_NAME + ".app")
+    if version is None:
+        version = _default_version()
     # Refuse to publish a bundle inside another bundle. --out defaults to the
     # binary's directory, and the documented rewrap points --binary at the
     # executable inside the installed app, so the default lands a second

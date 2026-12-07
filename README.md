@@ -70,10 +70,20 @@ Run it with no arguments to download the macOS build for this machine, check
 the zip and the binary's architecture, rebuild the bundle, install it in
 `/Applications`, and record the tag and the asset's SHA-256 in
 `upstream.lock.json`. The bundle's Finder version comes from that lock, so it
-names the binary that is actually inside. The rebuild passes `icon.svg`, so a
-sync cannot replace the app icon with the generic one; replace that file to
-use a different icon. A tag already recorded is not downloaded again unless
-`--force` asks for it, and a re-published tag whose digest changed is refused.
+names the binary that is actually inside; `VERSION` is written at the same
+time as the repo's release number and the fallback for a copied-around
+`make_vdi_app.py`. The rebuild passes `icon.svg`, so a sync cannot replace the
+app icon with the generic one; replace that file to use a different icon.
+
+A release is skipped only when both the lock and the installed bundle name it,
+so a fresh clone and a deleted app both install. A latest release older than
+the wrapped one is refused, because GitHub orders "latest" by creation time
+rather than version. `--force` re-downloads and accepts a tag whose digest is
+not yet recorded. A re-published tag whose digest changed is refused. The lock
+is a record of what was installed and a tripwire for a re-published tag, not a
+signature: the binary is checked for shape and architecture, not for an
+upstream signature. `--install` normally needs no `sudo`; running the sync as
+root would leave root-owned files in the repository.
 
 ## What the wrapper does
 
