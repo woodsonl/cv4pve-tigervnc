@@ -1,0 +1,7 @@
+{
+  "asset": "cv4pve-vdi-osx-arm64.zip",
+  "asset_sha256": "8b955df2b4c0f910afd030ec337ebed6b9d93d9af21f503542b4c16509eaae25",
+  "repo": "Corsinvest/cv4pve-vdi",
+  "tag": "1.8.1",
+  "url": "https://github.com/Corsinvest/cv4pve-vdi/releases/download/v1.8.1/cv4pve-vdi-osx-arm64.zip"
+}

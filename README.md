@@ -13,11 +13,15 @@ not affiliated with Corsinvest or Proxmox.
 ## Requirements
 
 - [TigerVNC](https://www.tigervnc.org/) for macOS. Verified against 1.16.2.
-- cv4pve-vdi 1.8.0, the release whose `.vv` writer this matches. The `.vv`
+- cv4pve-vdi 1.8.1, the release whose `.vv` writer this matches. The `.vv`
   fields are unchanged in `Corsinvest.ProxmoxVE.Api.Extension` 9.2.6, so the
   wrapper works with a build that carries it too.
 - Python 3. Stdlib only, nothing to install. Verified on the macOS system
   Python 3.9.6.
+- ImageMagick (`magick` in `PATH`), only for rebuilding the bundle icon from
+  `icon.svg` during a sync. The sync checks for it at rebuild time, after
+  downloading, and stops with a clear error when it is missing. Used on its
+  own, `make_vdi_app.py` needs no ImageMagick for an `.icns` or `.png` icon.
 
 ## Setup
 
@@ -55,6 +59,42 @@ If TigerVNC is somewhere other than `/Applications`, point
 `CV4PVE_TIGERVNC_VIEWER` at the binary. cv4pve-vdi passes its own environment
 down, so export it before launching cv4pve-vdi, or set it in a
 `LaunchServices`-visible way.
+
+## Updating the wrapped app
+
+`sync_upstream.py` keeps the bundled cv4pve-vdi in step with its upstream
+release. `--check` reports the newest tag and the one that is wrapped, without
+downloading anything:
+
+```sh
+./sync_upstream.py --check
+```
+
+Run it with no arguments to download the macOS build for this machine, check
+the zip and the binary's architecture, rebuild the bundle, install it in
+`/Applications`, and record the tag and the asset's SHA-256 in
+`upstream.lock.json`. The rebuild passes the release tag as the bundle
+version, so it names the binary that is actually inside, and the lock then
+records that tag. `VERSION` is written in the same run, as the repo's
+release number and the fallback a copied-around `make_vdi_app.py` uses when
+no valid lock tag is present. The rebuild passes `icon.svg`, so a sync cannot
+replace the app icon with the generic one; replace that file to use a
+different icon.
+
+A release is skipped only when both the lock and the installed bundle name it,
+so a fresh clone and a deleted app both install. A latest release older than
+the wrapped one is refused, because GitHub orders "latest" by creation time
+rather than version. `--force` re-downloads and accepts a tag whose digest is
+not yet recorded. For the recorded asset, a re-published tag whose extracted
+binary digest changed is refused, even with `--force` (edit the lock by hand
+to override it deliberately); a re-packaged zip containing the same binary is
+accepted and its new zip digest recorded. The lock records one asset, the
+build for the machine that last synced, so switching architecture starts a
+new trust-on-first-use pin for that asset. The lock
+is a record of what was installed and a tripwire for a re-published tag, not a
+signature: the binary is checked for shape and architecture, not for an
+upstream signature. The install step normally needs no `sudo`; running the
+sync as root would leave root-owned files in the repository.
 
 ## What the wrapper does
 
@@ -331,3 +371,7 @@ Everything else was written for this repo. `.vv` field names and the ticket
 format come from reading `Corsinvest/cv4pve-api-dotnet`
 `RemoteViewerHelper.CreateVncWebSocketBridgeAsync` and `PVE::API2::Nodes.pm` at
 the versions named above.
+
+`icon.svg` is the cv4pve-vdi icon from that project's repository
+(`docs/public/icon.svg`). Its pictogram is Lucide's "screen-share", used under
+the ISC license.
