@@ -836,6 +836,15 @@ class RebuildTests(unittest.TestCase):
     # exactly this way; seam=subprocess.run patched, the icon path is real;
     # no_claim=what make_vdi_app.py does with the icon once invoked.
 
+    def setUp(self):
+        # rebuild() preflights magick for the SVG icon; these tests exercise
+        # the subprocess contract, so magick presence is patched on rather
+        # than inherited from the machine running the suite (CI has none).
+        patcher = mock.patch.object(sync.shutil, "which",
+                                    return_value="/usr/local/bin/magick")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_rebuild_passes_icon_and_version(self):
         proc = mock.Mock(returncode=0, stdout="", stderr="")
         with mock.patch.object(sync.subprocess, "run",
