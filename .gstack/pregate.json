@@ -19,6 +19,15 @@
     ],
     ".github/workflows/ci.yml": [
       "test_cv4pve_tigervnc_wrapper.py"
+    ],
+    "build.sh": [
+      "test_scripts.py"
+    ],
+    "install.sh": [
+      "test_scripts.py"
+    ],
+    "release.sh": [
+      "test_scripts.py"
     ]
   },
   "empty_lanes": [],
@@ -35,7 +44,11 @@
       "icon.svg",
       "upstream.lock.json",
       "ruff.toml",
-      ".github"
+      ".github",
+      "build.sh",
+      "install.sh",
+      "release.sh",
+      "test_scripts.py"
     ]
   },
   "allowlist": [
