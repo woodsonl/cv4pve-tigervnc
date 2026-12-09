@@ -334,6 +334,78 @@ def _extract_binary(zip_path, dest_dir, machine=None):
     return out
 
 
+def fetch_locked_binary(build_dir, version):
+    """Download the asset pinned in the lock into build_dir.
+
+    Returns the extracted cv4pve-vdi binary path. build.sh calls this so the
+    download, hash check, and extraction live in one tested place instead of
+    a second copy in shell. Raises SyncError on any mismatch with the lock
+    or the requested version; writes only inside build_dir (cache/ and
+    binary/ subdirectories).
+    """
+    lock = read_lock()
+    tag = lock.get("tag")
+    name = lock.get("asset")
+    url = lock.get("url")
+    want = lock.get("asset_sha256")
+    if not (isinstance(tag, str) and _same_tag(tag, version)):
+        raise SyncError(
+            f"upstream.lock.json pins {tag!r}, not {version!r}; "
+            "run ./sync_upstream.py first")
+    if not (name and url and want):
+        raise SyncError(
+            "upstream.lock.json is missing asset, url, or asset_sha256")
+    # The lock is data, not instructions: validate its fields by type and
+    # shape before any of them becomes a path or a comparison. _download
+    # truncates its destination, so a traversal asset name must never reach
+    # it, on any allowed host.
+    if not isinstance(name, str) or not isinstance(url, str) \
+            or not isinstance(want, str):
+        raise SyncError(
+            "upstream.lock.json asset, url, and asset_sha256 must be strings")
+    if name in ("", ".", "..") or os.path.basename(name) != name:
+        raise SyncError(
+            f"upstream.lock.json asset is not a bare filename: {name!r}")
+    if len(want) != 64 or any(c not in "0123456789abcdef" for c in want):
+        raise SyncError(
+            "upstream.lock.json asset_sha256 is not a SHA-256 digest")
+    _check_asset_url(url, tag, name)
+    cache_dir = os.path.join(build_dir, "cache")
+    if os.path.islink(cache_dir):
+        raise SyncError(f"cache directory is a symbolic link: {cache_dir}")
+    os.makedirs(cache_dir, exist_ok=True)
+    if os.path.islink(cache_dir):
+        raise SyncError(f"cache directory is a symbolic link: {cache_dir}")
+    zip_path = os.path.join(cache_dir, name)
+    # Download into a private temp file created inside cache_dir, then rename
+    # into place and re-hash the final path. A pre-planted symlink at
+    # zip_path is replaced by the rename itself, never followed, and a swap
+    # between download and rename is caught by the re-hash.
+    tmp_fd, tmp_path = tempfile.mkstemp(dir=cache_dir)
+    os.close(tmp_fd)
+    try:
+        digest = _download(url, tmp_path)
+        if digest != want:
+            raise SyncError(
+                f"downloaded asset sha256 {digest} does not match "
+                f"the lock ({want})")
+        os.replace(tmp_path, zip_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+    if _sha256_file(zip_path) != want:
+        raise SyncError(
+            f"downloaded asset sha256 {_sha256_file(zip_path)} does not "
+            f"match the lock ({want})")
+    out_dir = os.path.join(build_dir, "binary")
+    if os.path.islink(out_dir):
+        raise SyncError(f"binary directory is a symbolic link: {out_dir}")
+    os.makedirs(out_dir, exist_ok=True)
+    if os.path.islink(out_dir):
+        raise SyncError(f"binary directory is a symbolic link: {out_dir}")
+    return _extract_binary(zip_path, out_dir)
+
+
 def _readme_text():
     """The README text, once its requirement bullet is proven to be singular.
 

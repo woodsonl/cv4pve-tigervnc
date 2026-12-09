@@ -96,6 +96,50 @@ signature: the binary is checked for shape and architecture, not for an
 upstream signature. The install step normally needs no `sudo`; running the
 sync as root would leave root-owned files in the repository.
 
+### Building, installing, and releasing the bundle
+
+Three scripts split the same work sync does into package, install, and
+publish steps, mirroring the sequence used in other repos on this machine:
+
+```sh
+./build.sh    # package only; never touches /Applications
+./install.sh  # verified replacement in /Applications, then relaunch
+./release.sh  # tag v$VERSION and publish the packaged zip to GitHub
+```
+
+`build.sh` wraps the pinned upstream binary from `upstream.lock.json`
+(downloaded into `$BUILD_DIR/cache`, `.build/cache` by default, and
+hash-checked through `sync_upstream.py` itself) using the current
+`VERSION`. It writes the bundle and a zip plus a `release-manifest`
+(artifact, version, SHA-256, source commit, dirty flag, and binary source)
+into `$BUILD_DIR` (`.build/` by default). Point `CV4PVE_VDI_BINARY` at a
+prebuilt `cv4pve-vdi` executable to wrap a local
+build instead, for example a `dotnet publish` of a cv4pve-vdi checkout.
+
+`install.sh` refuses a dirty checkout unless `ALLOW_DIRTY_INSTALL=1`, verifies
+the manifest, the zip hash, the bundle metadata, and the signature, quits a
+running copy gracefully, swaps the bundle in through `make_vdi_app.py`, and
+relaunches it. `INSTALL_DIR` and `BUILD_DIR` override the defaults.
+
+`release.sh` requires a clean tree whose HEAD matches the manifest and
+whose recorded source is the pinned `upstream:$VERSION` build, verifies
+the packaged bundle again, takes the notes from the `CHANGELOG.md` section for
+`VERSION`, refuses a draft or prerelease release outright and an already
+published release that already carries the asset (a published release
+missing the asset is resumed by uploading it), pushes only the
+`v$VERSION` tag, and creates the GitHub release with the zip attached.
+`RELEASE_DRY_RUN=1` runs every check and stops before pushing anything.
+
+Version means the wrapped upstream release here: `sync_upstream.py` rewrites
+`VERSION` on each sync, and the release tag comes from it. A wrapper-only
+change therefore cannot re-release the same version, and moving `VERSION`
+by hand does not make one publishable with these scripts: the pinned build
+requires `VERSION` to match the `upstream.lock.json` tag, and `release.sh`
+requires an `upstream:$VERSION` source, so a `CV4PVE_VDI_BINARY` override
+build can be installed locally but not published. A hand-moved `VERSION`
+is still the sync floor, so the next sync will refuse to downgrade over it
+without `--force`.
+
 ## What the wrapper does
 
 cv4pve-vdi writes this, from `RemoteViewerHelper.CreateVncWebSocketBridgeAsync`:

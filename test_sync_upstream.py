@@ -20,6 +20,7 @@ import io
 import json
 import os
 import plistlib
+import shutil
 import stat
 import struct
 import tempfile
@@ -295,6 +296,160 @@ class ExtractTests(unittest.TestCase):
             with self.assertRaises(sync.SyncError) as caught:
                 sync._extract_binary(path, work, machine="arm64")
             self.assertIn("not a 64-bit Mach-O", str(caught.exception))
+
+
+class FetchLockedBinaryTests(unittest.TestCase):
+    # Value: protects=build.sh wraps exactly the binary the lock names, and
+    # a tag or digest mismatch stops before extraction; fails_when=the tag
+    # check is inverted, the digest comparison is dropped, or the cache and
+    # binary layout drift from what build.sh expects; why_new=build.sh is a
+    # second call site for the download sequence and shell glue gets no
+    # coverage from main() tests; seam=_download is faked with a real zip,
+    # the lock is a real file in a temp dir; no_claim=the network, or that
+    # make_vdi_app.py accepts the extracted binary.
+    URL = ("https://github.com/Corsinvest/cv4pve-vdi/releases/download/"
+           "v1.8.1/cv4pve-vdi-osx-arm64.zip")
+
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        self.lock = os.path.join(self.work.name, "upstream.lock.json")
+        self.build_dir = os.path.join(self.work.name, "build")
+        self.patches = [
+            mock.patch.object(sync, "LOCK", self.lock),
+            mock.patch.object(sync.platform, "machine",
+                              return_value="arm64"),
+        ]
+        for patcher in self.patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _write_lock(self, tag="1.8.1", digest="a" * 64):
+        with open(self.lock, "w", encoding="utf-8") as fh:
+            json.dump({"tag": tag,
+                       "asset": "cv4pve-vdi-osx-arm64.zip",
+                       "asset_sha256": digest,
+                       "url": self.URL}, fh)
+
+    def _fake_download(self, digest):
+        def fake(url, dest):
+            _write_zip(dest, "cv4pve-vdi", _macho(ARM64))
+            return digest
+        return fake
+
+    def test_tag_mismatch_refuses_without_downloading(self):
+        self._write_lock(tag="1.8.0")
+        with mock.patch.object(sync, "_download") as download, \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.fetch_locked_binary(self.build_dir, "1.8.1")
+        self.assertIn("pins", str(caught.exception))
+        download.assert_not_called()
+
+    def test_digest_mismatch_refuses_before_extraction(self):
+        self._write_lock(digest="a" * 64)
+        with mock.patch.object(sync, "_download",
+                               side_effect=self._fake_download("b" * 64)), \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.fetch_locked_binary(self.build_dir, "1.8.1")
+        self.assertIn("does not match", str(caught.exception))
+        self.assertFalse(os.path.exists(
+            os.path.join(self.build_dir, "binary", "cv4pve-vdi")))
+
+    def test_missing_lock_fields_refused_without_download(self):
+        with open(self.lock, "w", encoding="utf-8") as fh:
+            json.dump({"tag": "1.8.1",
+                       "asset": "cv4pve-vdi-osx-arm64.zip"}, fh)
+        with mock.patch.object(sync, "_download") as download, \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.fetch_locked_binary(self.build_dir, "1.8.1")
+        self.assertIn("missing asset, url, or asset_sha256",
+                      str(caught.exception))
+        download.assert_not_called()
+
+    def _prepared_zip(self):
+        fixture = os.path.join(self.work.name, "asset.zip")
+        _write_zip(fixture, "cv4pve-vdi", _macho(ARM64))
+        with open(fixture, "rb") as fh:
+            return fixture, hashlib.sha256(fh.read()).hexdigest()
+
+    def _copy_download(self, fixture, digest):
+        def fake(_url, dest):
+            shutil.copyfile(fixture, dest)
+            return digest
+        return fake
+
+    def test_check_asset_url_called_with_lock_values(self):
+        fixture, want = self._prepared_zip()
+        self._write_lock(digest=want)
+        with mock.patch.object(sync, "_check_asset_url") as check_url, \
+                mock.patch.object(sync, "_download",
+                                  side_effect=self._copy_download(fixture, want)):
+            sync.fetch_locked_binary(self.build_dir, "1.8.1")
+        check_url.assert_called_once_with(
+            self.URL, "1.8.1", "cv4pve-vdi-osx-arm64.zip")
+
+    def test_download_error_propagates(self):
+        self._write_lock(digest="a" * 64)
+        with mock.patch.object(sync, "_download",
+                               side_effect=sync.SyncError("truncated")), \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.fetch_locked_binary(self.build_dir, "1.8.1")
+        self.assertIn("truncated", str(caught.exception))
+
+    def test_traversal_asset_name_refused_before_download(self):
+        with open(self.lock, "w", encoding="utf-8") as fh:
+            json.dump({"tag": "1.8.1",
+                       "asset": "../../evil.zip",
+                       "asset_sha256": "a" * 64,
+                       "url": "https://objects.githubusercontent.com/evil.zip"},
+                      fh)
+        with mock.patch.object(sync, "_download") as download, \
+                self.assertRaises(sync.SyncError) as caught:
+            sync.fetch_locked_binary(self.build_dir, "1.8.1")
+        self.assertIn("bare filename", str(caught.exception))
+        download.assert_not_called()
+
+    def test_lock_field_types_and_digest_shape_refused(self):
+        cases = [
+            ({"tag": "1.8.1", "asset": 123,
+              "asset_sha256": "a" * 64, "url": self.URL}, "must be strings"),
+            ({"tag": "1.8.1", "asset": "cv4pve-vdi-osx-arm64.zip",
+              "asset_sha256": "a" * 64, "url": 123}, "must be strings"),
+            ({"tag": "1.8.1", "asset": "cv4pve-vdi-osx-arm64.zip",
+              "asset_sha256": "zz", "url": self.URL}, "not a SHA-256"),
+        ]
+        for lock_data, message in cases:
+            with self.subTest(lock=lock_data):
+                with open(self.lock, "w", encoding="utf-8") as fh:
+                    json.dump(lock_data, fh)
+                with mock.patch.object(sync, "_download") as download, \
+                        self.assertRaises(sync.SyncError) as caught:
+                    sync.fetch_locked_binary(self.build_dir, "1.8.1")
+                self.assertIn(message, str(caught.exception))
+                download.assert_not_called()
+
+    def test_symlinked_cache_dir_refused_before_download(self):
+        self._write_lock(digest="a" * 64)
+        elsewhere = os.path.join(self.work.name, "elsewhere")
+        os.makedirs(elsewhere)
+        os.makedirs(self.build_dir, exist_ok=True)
+        os.symlink(elsewhere, os.path.join(self.build_dir, "cache"))
+        with mock.patch.object(sync, "_download") as download, self.assertRaises(sync.SyncError) as caught:
+            sync.fetch_locked_binary(self.build_dir, "1.8.1")
+        self.assertIn("symbolic link", str(caught.exception))
+        download.assert_not_called()
+
+    def test_happy_path_returns_extracted_binary(self):
+        fixture, want = self._prepared_zip()
+        self._write_lock(digest=want)
+        with mock.patch.object(sync, "_download",
+                               side_effect=self._copy_download(fixture, want)):
+            binary = sync.fetch_locked_binary(self.build_dir, "1.8.1")
+        self.assertEqual(os.path.basename(binary), "cv4pve-vdi")
+        self.assertEqual(binary, os.path.join(
+            self.build_dir, "binary", "cv4pve-vdi"))
+        with open(binary, "rb") as fh:
+            self.assertEqual(fh.read(), _macho(ARM64))
 
 
 class MainTests(unittest.TestCase):
