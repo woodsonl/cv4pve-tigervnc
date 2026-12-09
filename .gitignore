@@ -6,3 +6,4 @@ __pycache__/
 VERSION.*.tmp
 README.*.tmp
 upstream.lock.*.tmp
+.build/

@@ -23,6 +23,8 @@ Stdlib only; macOS only (iconutil, sips, codesign).
 
 import argparse
 import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import plistlib
@@ -558,7 +560,7 @@ def _sweep_stale(parent, dest=None):
         _remove_scratch(os.path.join(parent, entry))
 
 
-def _swap_in(staged, dest):
+def _swap_in(staged, dest, before_swap=None):
     """Rename staged onto dest, keeping the previous dest recoverable.
 
     The old copy is moved aside rather than deleted, so a failure partway
@@ -567,6 +569,11 @@ def _swap_in(staged, dest):
     """
     backup = None
     try:
+        # Last-moment caller guard (install.sh passes one that refuses while
+        # the app is running). It runs before anything moves, so a refusal
+        # here leaves dest exactly as it was.
+        if before_swap is not None:
+            before_swap()
         _clear_dangling_dest(dest)
         if os.path.islink(dest):
             # A link that resolves to something is a decision someone made:
@@ -1146,7 +1153,65 @@ def _source_fingerprint(root):
     return tuple(sorted(seen))
 
 
-def install(bundle, dest_root=None):
+def _acquire_install_lock(dest_root):
+    """An exclusive lock file fd for installs into dest_root.
+
+    The lock name is keyed by the resolved destination, so installs into
+    different roots do not block each other and two installs into the same
+    root serialize instead of interleaving their staging copies and swaps.
+    The lock directory lives in the per-user temp dir, never in dest_root:
+    /Applications is group-writable, so a lock pathname there could be
+    swapped under a holder. Raises BundleError when another install holds
+    the lock right now.
+    """
+    lock_dir = os.path.join(tempfile.gettempdir(), "cv4pve-vdi-locks")
+    if os.path.islink(lock_dir):
+        raise BundleError(
+            f"install lock directory is a symbolic link: {lock_dir}")
+    os.makedirs(lock_dir, 0o700, exist_ok=True)
+    # A pre-existing directory keeps its mode and owner: verify both before
+    # trusting locks inside it, and tighten the mode when we own it. A
+    # foreign-owned directory is a hard refusal, never a silent proceed.
+    lock_stat = os.lstat(lock_dir)
+    if not stat.S_ISDIR(lock_stat.st_mode) \
+            or lock_stat.st_uid != os.geteuid():
+        raise BundleError(
+            f"install lock directory is not owned by this user: {lock_dir}")
+    if lock_stat.st_mode & 0o077:
+        os.chmod(lock_dir, 0o700)
+        lock_stat = os.lstat(lock_dir)
+        if lock_stat.st_mode & 0o077:
+            raise BundleError(
+                f"install lock directory is not private: {lock_dir}")
+    key = hashlib.sha256(
+        os.path.realpath(dest_root).encode("utf-8")).hexdigest()[:16]
+    fd = os.open(os.path.join(lock_dir, key + ".lock"),
+                 os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise BundleError(
+            f"another install into {dest_root} is already running")
+    return fd
+
+
+def install(bundle, dest_root=None, before_swap=None):
+    """install() with the per-destination lock held for the whole swap.
+
+    before_swap, when given, runs inside _swap_in immediately before the
+    destination moves aside; raising there aborts the install with the
+    installed bundle untouched.
+    """
+    root = INSTALL_ROOT if dest_root is None else dest_root
+    lock_fd = _acquire_install_lock(root)
+    try:
+        return _install_impl(bundle, dest_root, before_swap)
+    finally:
+        os.close(lock_fd)
+
+
+def _install_impl(bundle, dest_root=None, before_swap=None):
     """Copy the bundle into dest_root (default INSTALL_ROOT), replacing
     any older copy. dest_root is a parameter so tests can target a temp
     dir instead of the real /Applications.
@@ -1272,7 +1337,7 @@ def install(bundle, dest_root=None):
         # actually launches it. Normalise the staged executable to the same 0755
         # build_bundle gives it.
         _normalize_executable(staged)
-        _swap_in(staged, dest)
+        _swap_in(staged, dest, before_swap)
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)
         raise

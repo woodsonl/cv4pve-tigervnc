@@ -877,6 +877,99 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(
             os.path.join(dest, "Contents", "Info.plist")))
 
+    def test_before_swap_hook_abort_leaves_dest_intact(self):
+        # Value: protects=the installed app when a caller-side guard refuses
+        # at the last moment (install.sh passes one that refuses while the
+        # app is running again); fails_when=the hook runs after the move
+        # aside, or its refusal is swallowed and the swap commits anyway;
+        # why_new=the quit-to-swap window is where a relaunch used to be
+        # swapped out from under a live process; seam=dest_root injected,
+        # hook raises BundleError; no_claim=that install.sh's guard detects
+        # every launch form.
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        dest = mva.install(bundle, dest_root=self.dest_root)
+        marker = os.path.join(dest, "Contents", "Resources", "GOOD")
+        with open(marker, "w") as fh:
+            fh.write("installed")
+
+        def refuse():
+            raise mva.BundleError("started again")
+
+        with self.assertRaises(mva.BundleError):
+            mva.install(bundle, dest_root=self.dest_root, before_swap=refuse)
+        with open(marker, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "installed")
+
+    def test_install_lock_contention_refused(self):
+        # Value: protects=two concurrent installs into one destination from
+        # interleaving staging copies and swaps; fails_when=the lock is not
+        # taken, or is keyed wrong so holders never contend; why_new=the
+        # pid-suffixed staging names stop byte mixing but not swap ordering;
+        # seam=the lock file is held with flock in this process, keyed the
+        # same way _acquire_install_lock keys it; no_claim=locks held by
+        # install.sh, which derives the same key in shell.
+        import fcntl
+        import hashlib
+
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        lock_dir = os.path.join(tempfile.gettempdir(), "cv4pve-vdi-locks")
+        os.makedirs(lock_dir, exist_ok=True)
+        key = hashlib.sha256(
+            os.path.realpath(self.dest_root).encode("utf-8")).hexdigest()[:16]
+        fd = os.open(os.path.join(lock_dir, key + ".lock"),
+                     os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with self.assertRaises(mva.BundleError) as caught:
+            mva.install(bundle, dest_root=self.dest_root)
+        self.assertIn("another install", str(caught.exception))
+        self.assertFalse(os.path.exists(
+            os.path.join(self.dest_root, "cv4pve-vdi.app")))
+
+    def test_lock_dir_symlink_refused(self):
+        # Value: protects=the install lock from a pre-planted symlink in the
+        # shared temp namespace; fails_when=the lock directory is followed
+        # and the lock file lands wherever the link points; why_new=the lock
+        # is the only thing serializing installs into one destination;
+        # seam=lock dir path computed the same way the implementation does;
+        # no_claim=other same-user tampering with the temp namespace.
+        import tempfile as _tf
+
+        lock_dir = os.path.join(_tf.gettempdir(), "cv4pve-vdi-locks")
+        if os.path.lexists(lock_dir):
+            self.skipTest("shared lock dir already exists in this environment")
+        target = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(target)
+        os.symlink(target, lock_dir)
+        self.addCleanup(os.unlink, lock_dir)
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        with self.assertRaises(mva.BundleError) as caught:
+            mva.install(bundle, dest_root=self.dest_root)
+        self.assertIn("symbolic link", str(caught.exception))
+
+    def test_lock_dir_mode_tightened(self):
+        # Value: protects=lock exclusion from other local users when the
+        # lock directory pre-exists loose; fails_when=a 0755 lock dir is
+        # accepted as-is and another user can swap lock pathnames;
+        # why_new=the directory is created once and then trusted forever;
+        # seam=real lock dir in the temp namespace, mode asserted after;
+        # no_claim=ownership by another user (refused, covered by code path
+        # inspection only).
+        import tempfile as _tf
+
+        lock_dir = os.path.join(_tf.gettempdir(), "cv4pve-vdi-locks")
+        os.makedirs(lock_dir, exist_ok=True)
+        if os.path.islink(lock_dir):
+            self.skipTest("lock dir is a symlink in this environment")
+        try:
+            os.chmod(lock_dir, 0o755)
+        except OSError:
+            self.skipTest("lock dir not owned by this user")
+        bundle = mva.build_bundle(self.binary, self.tmp)
+        mva.install(bundle, dest_root=self.dest_root)
+        mode = stat.S_IMODE(os.lstat(lock_dir).st_mode)
+        self.assertEqual(mode, 0o700)
+
     def test_install_replaces_older_copy(self):
         # Value: protects=an update overwrites the previous bundle cleanly;
         # fails_when=copytree hits a non-empty dir and raises, or stale files
@@ -2636,7 +2729,7 @@ class InstallTests(unittest.TestCase):
         bundle = mva.build_bundle(self.binary, self.tmp)
         staged_paths = []
 
-        def spy_swap(staged, dest):
+        def spy_swap(staged, dest, before_swap=None):
             staged_paths.append(os.path.basename(staged))
 
         with mock.patch.object(mva, "_swap_in", side_effect=spy_swap):
